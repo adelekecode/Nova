@@ -134,7 +134,7 @@ test("the code on the way works once, and only in the browser that began", async
 test("an admin sees who and how much, and nothing of what is in a database", async () => {
   const { body } = await ada.console("databases", { method: "POST", body: { name: "Greenhouse" } });
   const wrote = await fetch(`${origin}/v1/write`, {
-    method: "POST", headers: { authorization: `Bearer ${body.key}`, "content-type": "application/json" }, body: JSON.stringify({ metric: "secret_metric", value: 4711 }),
+    method: "POST", headers: { authorization: `Bearer ${body.key}`, "content-type": "application/json" }, body: JSON.stringify({ metric: "secret_metric", value: -4711.25 }),
   });
   assert.equal(wrote.status, 200);
   let found;
@@ -155,7 +155,8 @@ test("an admin sees who and how much, and nothing of what is in a database", asy
   for (let tries = 0; tries < 50 && !entry; tries++) (await sleep(50), [entry] = (await ada.admin("activity")).body.entries);
   assert.deepEqual([entry.kind, entry.by, entry.database, entry.owner], ["created", "ada", "Greenhouse", "ada"]);
   const everything = JSON.stringify(await Promise.all(PAGES.map((page) => ada.admin(page))));
-  for (const secret of ["secret_metric", "4711", body.key]) assert.ok(!everything.includes(secret), secret);
+  // The value can't be part of a time, a size or an id: those have no fraction, or aren't negative.
+  for (const secret of ["secret_metric", "-4711.25", body.key]) assert.ok(!everything.includes(secret), secret);
   assert.equal((await ada.admin("overview?range=1y")).status, 400);
   // Nothing can be changed here.
   for (const method of ["POST", "PUT", "PATCH", "DELETE"]) assert.equal((await ada.admin("databases", { method })).status, 405, method);

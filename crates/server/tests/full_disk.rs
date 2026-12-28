@@ -102,6 +102,10 @@ fn files(directory: &Path, extension: &str) -> usize {
 }
 
 /// Writes to a file until not a single byte is left.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "it fills a real disk, which only the system can say is full"
+)]
 fn fill_disk(path: &Path) {
     let mut file = File::create(path).unwrap();
     for size in [1 << 20, 4096, 1] {

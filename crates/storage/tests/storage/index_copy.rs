@@ -350,3 +350,85 @@ fn the_copy_of_a_later_version_is_left_alone() {
     let segment = Segment::open(&path).unwrap();
     assert_eq!(segment.index_copy_fault().unwrap(), None);
 }
+
+/// Reads that the disk can't do, in a segment or in the copy of its index.
+#[cfg(all(unix, feature = "test-hooks"))]
+mod read_faults {
+    use std::{fs, path::Path};
+
+    use nova_storage::{
+        CopyFault, Segment, StorageError,
+        read_faults::{Failing, fail_reads},
+    };
+    use tempfile::tempdir;
+
+    use super::{copy_of, with_copy};
+    use crate::layout::{NEWEST, assert_holds, index_range, sample};
+
+    /// Where the copy's parts of the segment start, after its header.
+    const COPY_HEADER_BYTES: u64 = 32;
+
+    fn is_unreadable(error: &StorageError, file: &Path) -> bool {
+        matches!(error, StorageError::Io { path, source } if path == file && source.raw_os_error() == Some(5))
+    }
+
+    /// A copy that the disk can't read, in its parts or in its checksum, can't be trusted, so it is written again,
+    /// and the new one can be read.
+    #[test]
+    fn a_copy_that_the_disk_cant_read_is_written_again() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        with_copy(&path, NEWEST);
+        let segment = Segment::open(&path).unwrap();
+        let len = fs::metadata(copy_of(&path)).unwrap().len();
+        for bytes in [COPY_HEADER_BYTES..COPY_HEADER_BYTES + 1, len - 4..len] {
+            let fault = fail_reads(&copy_of(&path), bytes, Failing::Always);
+            assert_eq!(
+                segment.index_copy_fault().unwrap(),
+                Some(CopyFault::Different)
+            );
+            assert_eq!(fault.failed(), 1);
+            segment.write_index_copy().unwrap();
+            assert_eq!(segment.index_copy_fault().unwrap(), None);
+            assert_eq!(fault.failed(), 1);
+        }
+    }
+
+    /// The segment itself failing to read says nothing about the copy, which is left as it is.
+    #[test]
+    fn a_segment_the_disk_cant_read_leaves_its_copy_alone() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        with_copy(&path, NEWEST);
+        let segment = Segment::open(&path).unwrap();
+        let copy = fs::read(copy_of(&path)).unwrap();
+        let _fault = fail_reads(&path, 0..1, Failing::Always);
+        let error = segment.index_copy_fault().unwrap_err();
+        assert!(is_unreadable(&error, &path), "{error}");
+        assert_eq!(fs::read(copy_of(&path)).unwrap(), copy);
+    }
+
+    /// An index that the disk can't read is taken from the copy, as a damaged one is. If the copy can't be read
+    /// either, the segment doesn't open, rather than open without its points.
+    #[test]
+    fn an_index_the_disk_cant_read_is_taken_from_the_copy_if_that_can_be_read() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("00000000000000000001.seg");
+        let intact = with_copy(&path, NEWEST);
+        let index = index_range(&intact);
+        let index = index.start as u64..index.end as u64;
+        let _index_fault = fail_reads(&path, index, Failing::Always);
+        let segment = Segment::open(&path).unwrap();
+        assert!(segment.uses_index_copy());
+        assert_holds(&segment, &sample());
+        drop(segment);
+
+        let _copy_fault = fail_reads(
+            &copy_of(&path),
+            COPY_HEADER_BYTES..COPY_HEADER_BYTES + 1,
+            Failing::Always,
+        );
+        let error = Segment::open(&path).unwrap_err();
+        assert!(is_unreadable(&error, &path), "{error}");
+    }
+}

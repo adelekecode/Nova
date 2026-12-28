@@ -209,6 +209,8 @@ struct FullAfterMerge {
     released: AtomicUsize,
     /// The last merged segment that was written.
     published: Mutex<Option<PathBuf>>,
+    /// Whether the disk fails in another way once a merged segment was given up.
+    is_broken: AtomicBool,
     /// The merged segments that were given up, each when that happened.
     given_up: Mutex<Vec<PathBuf>>,
     logged: Logged,
@@ -224,6 +226,7 @@ impl FullAfterMerge {
             merges: AtomicUsize::new(0),
             released: AtomicUsize::new(0),
             published: Mutex::new(None),
+            is_broken: AtomicBool::new(false),
             given_up: Mutex::new(Vec::new()),
             logged: Logged::new(),
         });
@@ -253,6 +256,10 @@ impl FullAfterMerge {
                     hook.given_up.lock().unwrap().push(published);
                 }
                 Stage::SpaceNeeded => {
+                    let has_given_up = !hook.given_up.lock().unwrap().is_empty();
+                    if has_given_up && hook.is_broken.load(SeqCst) {
+                        return Err(io::Error::other("the disk is broken"));
+                    }
                     let full_at = hook.files.load(SeqCst);
                     if full_at > 0 && files(&hook.directory) >= full_at {
                         return Err(io::ErrorKind::StorageFull.into());
@@ -317,6 +324,92 @@ fn a_merged_segment_that_cannot_be_listed_is_given_up_for_room() {
     assert_eq!(engine.status().unusable_segments, 0);
     assert!(read(&engine, "old").is_empty());
     assert_eq!(read(&engine, "kept").len(), 99);
+    assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}
+
+/// If the segments that expired can't be removed right after a merged segment was given up, that is tried again later,
+/// and nothing is lost until then.
+#[test]
+fn a_removal_that_fails_after_a_merged_segment_was_given_up_is_tried_again() {
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let (full, engine) = FullAfterMerge::open(&setup, directory.path(), true);
+    full.is_broken.store(true, SeqCst);
+    fill_old(&engine);
+    let old = paths(directory.path(), "seg");
+    fill_last(&engine);
+    wait_until("the full disk", || full.is_full());
+    wait_until("the failure", || engine.status().merge_failure.is_some());
+    assert_eq!(full.given_up.lock().unwrap().len(), 1);
+    assert!(old.iter().all(|path| path.exists()));
+    assert_eq!(read(&engine, "kept").len(), 99);
+
+    full.is_broken.store(false, SeqCst);
+    wait_until("the removal", || old.iter().all(|path| !path.exists()));
+    assert!(read(&engine, "old").is_empty());
+    assert_eq!(read(&engine, "kept").len(), 99);
+    assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
+}
+
+/// Removing expired segments is tried every few milliseconds only while the disk is full and writes are refused. If it
+/// fails for another reason, trying again soon wouldn't help, so it waits as merging does.
+#[test]
+fn removing_waits_after_a_failure_that_is_not_a_full_disk() {
+    const FULL: usize = 1;
+    const BROKEN: usize = 2;
+    let directory = tempdir().unwrap();
+    let setup = setup();
+    let (state, failed) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let engine = {
+        let (state, failed) = (Arc::clone(&state), Arc::clone(&failed));
+        setup.open_with(directory.path(), move |stage| {
+            let is_background = thread::current().name() == Some("nova-checkpoint");
+            match state.load(SeqCst) {
+                FULL if stage == Stage::SpaceNeeded && is_background => {
+                    Err(io::ErrorKind::StorageFull.into())
+                }
+                BROKEN if stage == Stage::SpaceNeeded && is_background => {
+                    failed.fetch_add(1, SeqCst);
+                    Err(io::Error::other("the disk is broken"))
+                }
+                _ => Ok(()),
+            }
+        })
+    };
+    fill_old(&engine);
+    let old = paths(directory.path(), "seg");
+    // Without the copies, there is no other way to make room.
+    for copy in paths(directory.path(), "index") {
+        fs::remove_file(copy).unwrap();
+    }
+    state.store(FULL, SeqCst);
+    expire(&setup, &engine);
+    let refuse_for = |time: Duration| {
+        let until = Instant::now() + time;
+        while Instant::now() < until {
+            engine.shared.note_refused(std::iter::empty());
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // Merging waits for more than a second by then.
+    refuse_for(Duration::from_secs(2));
+    let failures = engine.metrics().merge_failures.get();
+    assert!(failures > 12, "{failures}");
+
+    state.store(BROKEN, SeqCst);
+    wait_until("another failure", || {
+        engine.shared.note_refused(std::iter::empty());
+        failed.load(SeqCst) > 0
+    });
+    let before = failed.load(SeqCst);
+    refuse_for(Duration::from_millis(500));
+    let attempts = failed.load(SeqCst) - before;
+    assert!(attempts <= 3, "{attempts}");
+    assert!(old.iter().all(|path| path.exists()));
+
+    state.store(0, SeqCst);
+    wait_until("the removal", || old.iter().all(|path| !path.exists()));
+    assert!(read(&engine, "old").is_empty());
     assert_eq!(read(&engine, "new"), [START + 25 * HOUR]);
 }
 

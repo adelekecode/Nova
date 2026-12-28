@@ -4,9 +4,9 @@
 //! notice nothing.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fmt,
-    net::{IpAddr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -37,8 +37,22 @@ const BUDGET: u32 = 10;
 const MAX_WAITING: u32 = 10;
 /// How long it takes until an address can try one more, and how long the answer to a wrong password takes.
 const PERIOD: Duration = Duration::from_secs(1);
-/// For how many addresses attempts are counted. All others share a budget.
-const MAX_ORIGINS: usize = 10_000;
+/// What an address may try.
+const ADDRESS: Level = Level {
+    budget: BUDGET,
+    period: PERIOD,
+};
+/// What all addresses of a network may try together: ten times as much. Whoever has many addresses of one network
+/// gets no more than that. Private addresses have no such budget, since those of a network aren't one customer there.
+const NETWORK: Level = Level {
+    budget: 10 * BUDGET,
+    period: Duration::from_millis(100),
+};
+/// For how many addresses attempts are counted, and for how many networks. A new address takes the place of one from
+/// the network that has the most. Networks without a place share a budget.
+const MAX_ORIGINS: usize = if cfg!(test) { 1_000 } else { 10_000 };
+/// How long an address from which a user logged in only needs its own budget, and not that of its network.
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How many wrong passwords are remembered for each address.
 const MAX_REMEMBERED: usize = 8;
 /// How often there is a message about wrong passwords from one address.
@@ -74,6 +88,36 @@ impl Origin {
         })
     }
 }
+
+impl Origin {
+    /// The network of an address: the first 48 bits of one of IPv6, or the first 24 of one of IPv4. Providers often
+    /// give each customer one of those.
+    fn network(self) -> Network {
+        Network(match self.0 {
+            IpAddr::V6(address) => IpAddr::V6(Ipv6Addr::from_bits(address.to_bits() >> 80 << 80)),
+            IpAddr::V4(address) => IpAddr::V4(Ipv4Addr::from_bits(address.to_bits() >> 8 << 8)),
+        })
+    }
+
+    /// Whether it is an address of the same machine, or of a private network, which nobody elsewhere can have.
+    fn is_private(self) -> bool {
+        match self.0 {
+            // The first 64 bits of `::1` are zeros.
+            IpAddr::V6(address) => {
+                address.is_unspecified()
+                    || address.is_unique_local()
+                    || address.is_unicast_link_local()
+            }
+            IpAddr::V4(address) => {
+                address.is_private() || address.is_loopback() || address.is_link_local()
+            }
+        }
+    }
+}
+
+/// Addresses that likely belong to the same customer of a provider, as the first of them.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct Network(IpAddr);
 
 impl fmt::Display for Origin {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -181,10 +225,90 @@ pub struct Fingerprint(Digest);
 
 #[derive(Default)]
 struct State {
-    origins: HashMap<Origin, Attempts>,
-    /// Of all addresses for which there was no place.
+    origins: Origins,
+    networks: HashMap<Network, Attempts>,
+    /// Of all networks for which there was no place.
     others: Option<Attempts>,
+    /// The addresses from which a user logged in, with when.
+    known: HashMap<Origin, Instant>,
     cleaned: Option<Instant>,
+    networks_cleaned: Option<Instant>,
+}
+
+/// The attempts of each address, and which network has the most addresses here. Whoever has many addresses makes a new
+/// one take the place of another each time, while other logins wait. So that takes a few steps, and doesn't go through
+/// all of them.
+#[derive(Default)]
+struct Origins {
+    /// Sorted, so those of a network are next to each other.
+    attempts: BTreeMap<Origin, Attempts>,
+    counts: HashMap<Network, usize>,
+    /// The same counts, with the most addresses last.
+    by_count: BTreeSet<(usize, Network)>,
+}
+
+impl Origins {
+    fn len(&self) -> usize {
+        self.attempts.len()
+    }
+
+    fn contains(&self, origin: Origin) -> bool {
+        self.attempts.contains_key(&origin)
+    }
+
+    /// Returns the attempts of an address, which begin now if there are none.
+    fn get_or_add(&mut self, origin: Origin, now: Instant) -> &mut Attempts {
+        if !self.contains(origin) {
+            self.count(origin.network(), |count| count + 1);
+        }
+        self.attempts
+            .entry(origin)
+            .or_insert_with(|| Attempts::new(now))
+    }
+
+    /// Forgets an address of the network that has the most, so that a new one has a place. Whoever has many addresses
+    /// then loses some of theirs, and a newcomer from elsewhere is never held up by them. Its network still counts what
+    /// they try.
+    fn forget_from_fullest_network(&mut self) {
+        let Some(&(_, network)) = self.by_count.last() else {
+            return;
+        };
+        let forgotten = self.attempts.range(Origin(network.0)..).next();
+        if let Some(origin) = forgotten.map(|(origin, _)| *origin) {
+            self.attempts.remove(&origin);
+            self.count(origin.network(), |count| count - 1);
+        }
+    }
+
+    /// Forgets all addresses whose attempts don't matter anymore. This goes through all of them.
+    fn clean(&mut self, now: Instant) {
+        self.attempts
+            .retain(|_, attempts| !attempts.can_be_forgotten(now));
+        self.counts.clear();
+        for origin in self.attempts.keys() {
+            *self.counts.entry(origin.network()).or_default() += 1;
+        }
+        let counts = self.counts.iter();
+        self.by_count = counts.map(|(network, count)| (*count, *network)).collect();
+    }
+
+    fn count(&mut self, network: Network, change: impl FnOnce(usize) -> usize) {
+        let before = self.counts.get(&network).copied().unwrap_or(0);
+        let after = change(before);
+        self.by_count.remove(&(before, network));
+        if after == 0 {
+            self.counts.remove(&network);
+        } else {
+            self.counts.insert(network, after);
+            self.by_count.insert((after, network));
+        }
+    }
+}
+
+/// How much can be tried at once, and how fast it comes back.
+struct Level {
+    budget: u32,
+    period: Duration,
 }
 
 /// The wrong attempts from one address.
@@ -209,21 +333,19 @@ impl Attempts {
         }
     }
 
-    /// Takes one from the budget. Returns for how long the attempt has to wait, or `None` if too many do
-    /// already.
-    fn spend(&mut self, now: Instant) -> Option<Duration> {
-        let full_at = self.full_at.max(now) + PERIOD;
-        let wait = full_at.duration_since(now).saturating_sub(PERIOD * BUDGET);
-        if wait > PERIOD * MAX_WAITING {
-            return None;
-        }
-        self.full_at = full_at;
-        Some(wait)
+    /// Returns what taking one from the budget would make of it, and for how long the attempt has to wait then, or
+    /// `None` if too many wait already.
+    fn cost(&self, now: Instant, level: &Level) -> Option<(Instant, Duration)> {
+        let full_at = self.full_at.max(now) + level.period;
+        let wait = full_at
+            .duration_since(now)
+            .saturating_sub(level.period * level.budget);
+        (wait <= PERIOD * MAX_WAITING).then_some((full_at, wait))
     }
 
     /// Whether there is something left of the budget.
-    fn has_budget(&self, now: Instant) -> bool {
-        self.full_at.max(now).duration_since(now) + PERIOD <= PERIOD * BUDGET
+    fn has_budget(&self, now: Instant, level: &Level) -> bool {
+        self.full_at.max(now).duration_since(now) + level.period <= level.period * level.budget
     }
 
     fn remember(&mut self, digest: Digest) {
@@ -244,6 +366,22 @@ impl Attempts {
         }
         self.logged = Some(now);
         Some(std::mem::take(&mut self.unlogged))
+    }
+
+    /// Takes one from the budget of an address, and maybe of its network, if both have room for another attempt
+    /// that waits. Returns for how long it waits, or `None` if too many do already, which costs nothing.
+    fn spend(&mut self, network: Option<&mut Self>, now: Instant) -> Option<Duration> {
+        let (full_at, wait) = self.cost(now, &ADDRESS)?;
+        let network_cost = match &network {
+            Some(network) => Some(network.cost(now, &NETWORK)?),
+            None => None,
+        };
+        self.full_at = full_at;
+        if let (Some(network), Some((network_full_at, network_wait))) = (network, network_cost) {
+            network.full_at = network_full_at;
+            return Some(wait.max(network_wait));
+        }
+        Some(wait)
     }
 
     fn can_be_forgotten(&self, now: Instant) -> bool {
@@ -310,7 +448,7 @@ impl Logins {
         let State {
             origins, others, ..
         } = &mut *state;
-        for attempts in origins.values_mut().chain(others) {
+        for attempts in origins.attempts.values_mut().chain(others) {
             attempts.remembered.clear();
         }
         drop(state);
@@ -392,12 +530,16 @@ impl Logins {
         let digest = digest(&self.key, &login.user, &hash(&login.password));
         let decision = self.decide(origin, digest, Instant::now());
         match decision {
-            Decision::Accept(entry) => return Ok(entry),
+            Decision::Accept(entry) => {
+                self.know(origin, Instant::now());
+                return Ok(entry);
+            }
             Decision::TooMany => return Err(LoginError::TooMany),
             Decision::Refuse => {}
             Decision::Wait(wait) => {
                 sleep_until(Instant::now() + wait).await;
                 if let Some(entry) = self.entry(Fingerprint(digest)) {
+                    self.know(origin, Instant::now());
                     return Ok(entry);
                 }
                 let now = Instant::now();
@@ -411,20 +553,23 @@ impl Logins {
 
     fn decide(&self, origin: Origin, digest: Digest, now: Instant) -> Decision {
         let entry = self.entry(Fingerprint(digest));
-        let decision = self.with_attempts(origin, now, |attempts| {
+        let decision = self.with_both(origin, now, |attempts, mut network| {
             if attempts.remembered.contains(&digest) {
                 return Decision::Refuse;
             }
-            if attempts.has_budget(now) {
+            let network_has_budget = network
+                .as_deref()
+                .is_none_or(|network| network.has_budget(now, &NETWORK));
+            if attempts.has_budget(now, &ADDRESS) && network_has_budget {
                 if let Some(entry) = entry {
                     return Decision::Accept(entry);
                 }
                 attempts.remember(digest);
-                attempts.spend(now);
+                attempts.spend(network, now);
                 return Decision::Refuse;
             }
             attempts
-                .spend(now)
+                .spend(network.take(), now)
                 .map_or(Decision::TooMany, Decision::Wait)
         });
         if matches!(decision, Decision::Refuse) {
@@ -441,29 +586,82 @@ impl Logins {
         }
     }
 
+    /// Notes that a user logged in from an address. Only a known address can take the place of another.
+    fn know(&self, origin: Origin, now: Instant) {
+        let mut state = self.lock();
+        let known = &mut state.known;
+        if known.len() >= MAX_ORIGINS && !known.contains_key(&origin) {
+            known.retain(|_, at| now.duration_since(*at) < KNOWN_FOR);
+            if known.len() >= MAX_ORIGINS {
+                let oldest = known
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(origin, _)| *origin);
+                oldest.map(|oldest| known.remove(&oldest));
+            }
+        }
+        known.insert(origin, now);
+    }
+
     fn with_attempts<T>(
         &self,
         origin: Origin,
         now: Instant,
         change: impl FnOnce(&mut Attempts) -> T,
     ) -> T {
+        self.with_both(origin, now, |attempts, _| change(attempts))
+    }
+
+    /// Changes the attempts of an address, and those of its network, unless the address is private, or a user logged in
+    /// from it in the last day.
+    fn with_both<T>(
+        &self,
+        origin: Origin,
+        now: Instant,
+        change: impl FnOnce(&mut Attempts, Option<&mut Attempts>) -> T,
+    ) -> T {
         let mut state = self.lock();
         let State {
             origins,
+            networks,
             others,
+            known,
             cleaned,
+            networks_cleaned,
         } = &mut *state;
-        if origins.len() >= MAX_ORIGINS
-            && !origins.contains_key(&origin)
-            && cleaned.is_none_or(|cleaned| now.duration_since(cleaned) >= PERIOD)
-        {
-            *cleaned = Some(now);
-            origins.retain(|_, attempts| !attempts.can_be_forgotten(now));
+        if origins.len() >= MAX_ORIGINS && !origins.contains(origin) {
+            if cleaned.is_none_or(|cleaned| now.duration_since(cleaned) >= PERIOD) {
+                *cleaned = Some(now);
+                origins.clean(now);
+            }
+            if origins.len() >= MAX_ORIGINS {
+                origins.forget_from_fullest_network();
+            }
         }
-        if origins.len() >= MAX_ORIGINS && !origins.contains_key(&origin) {
-            return change(others.get_or_insert_with(|| Attempts::new(now)));
+        let attempts = origins.get_or_add(origin, now);
+        let is_known = known
+            .get(&origin)
+            .is_some_and(|at| now.duration_since(*at) < KNOWN_FOR);
+        if is_known || origin.is_private() {
+            return change(attempts, None);
         }
-        change(origins.entry(origin).or_insert_with(|| Attempts::new(now)))
+        let network = origin.network();
+        if networks.len() >= MAX_ORIGINS && !networks.contains_key(&network) {
+            if networks_cleaned.is_none_or(|cleaned| now.duration_since(cleaned) >= PERIOD) {
+                *networks_cleaned = Some(now);
+                networks.retain(|_, attempts| attempts.full_at > now);
+            }
+            if networks.len() >= MAX_ORIGINS {
+                return change(
+                    attempts,
+                    Some(others.get_or_insert_with(|| Attempts::new(now))),
+                );
+            }
+        }
+        let network = networks
+            .entry(network)
+            .or_insert_with(|| Attempts::new(now));
+        change(attempts, Some(network))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -922,28 +1120,198 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn many_addresses_take_a_limited_amount_of_memory() {
+    async fn many_addresses_take_a_limited_amount_of_memory_and_hold_up_nobody_else() {
         let logins = logins();
+        // From the network that guesses next, before.
+        assert_eq!(
+            attempt(&logins, "0:0:0:ffff::1", RIGHT).await,
+            (Ok(Rights::ALL), 0)
+        );
         let now = Instant::now();
-        let wrong = digest(&logins.key, "", &hash("wrong"));
+        let wrong = |text: &str| digest(&logins.key, "", &hash(text));
+        // Many addresses of one network.
         for number in 0..MAX_ORIGINS + 500 {
             let address = Ipv6Addr::from_bits((number as u128) << 64);
-            logins.decide(Origin::new(IpAddr::V6(address)), wrong, now);
+            logins.decide(Origin::new(IpAddr::V6(address)), wrong("wrong"), now);
         }
-        assert_eq!(logins.lock().origins.len(), MAX_ORIGINS);
-        // Those without a place share a budget, which is used up by the same password only once.
+        assert!(logins.lock().origins.len() <= MAX_ORIGINS);
+        assert_eq!(logins.lock().networks.len(), 1);
+        // Together they have the budget of their network, and the attempts that wait for it.
+        let other = origin("0:0:0:fffe::1");
+        let decision = logins.decide(other, wrong("other"), now);
+        assert!(matches!(decision, Decision::TooMany));
+        // Someone from elsewhere, and someone of the same network who logged in before, get in at once.
         assert_eq!(
             attempt(&logins, "1.1.1.1", RIGHT).await,
             (Ok(Rights::ALL), 0)
         );
-        sleep(PERIOD).await;
-        exhaust(&logins, "1.1.1.1");
-        assert_eq!(attempt(&logins, "1.1.1.2", RIGHT).await.1, 1_000);
+        assert_eq!(
+            attempt(&logins, "0:0:0:ffff::1", RIGHT).await,
+            (Ok(Rights::ALL), 0)
+        );
 
-        sleep(LOG_PERIOD).await;
-        let wrong = attempt(&logins, "1.1.1.1", "wrong").await;
+        // Networks without a place share a budget, which doesn't hold up an address that is known.
+        let now = Instant::now();
+        for number in 1..=MAX_ORIGINS {
+            let address = Ipv6Addr::from_bits((number as u128) << 80);
+            logins.decide(Origin::new(IpAddr::V6(address)), wrong("wrong"), now);
+        }
+        assert_eq!(logins.lock().networks.len(), MAX_ORIGINS);
+        for number in 0..2 * NETWORK.budget {
+            let address = Ipv6Addr::from_bits((u128::from(number) + 1) << 100);
+            logins.decide(Origin::new(IpAddr::V6(address)), wrong("wrong"), now);
+        }
+        let decision = logins.decide(origin("3000::1"), wrong("other"), now);
+        assert!(matches!(decision, Decision::TooMany));
+        assert_eq!(
+            attempt(&logins, "1.1.1.1", RIGHT).await,
+            (Ok(Rights::ALL), 0)
+        );
+
+        // Places come back once their attempts are forgotten.
+        sleep(LOG_PERIOD + PERIOD * MAX_WAITING).await;
+        let wrong = attempt(&logins, "1.1.1.2", "wrong").await;
         assert_eq!(wrong.0, Err(LoginError::Wrong));
-        assert_eq!(logins.lock().origins.len(), 1);
+        assert!(logins.lock().origins.len() <= 3);
+        assert!(logins.lock().networks.len() <= 2);
+    }
+
+    /// Addresses of one network that are new each time try no more than the network may.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_has_a_budget_of_its_own() {
+        let logins = logins();
+        let now = Instant::now();
+        for number in 0..NETWORK.budget {
+            let address = Ipv6Addr::from_bits(0x2001_0db8 << 96 | u128::from(number) << 64);
+            let digest = digest(&logins.key, "", &hash(&number.to_string()));
+            let decision = logins.decide(Origin::new(IpAddr::V6(address)), digest, now);
+            assert!(matches!(decision, Decision::Refuse), "attempt {number}");
+        }
+        let digest = digest(&logins.key, "", &hash("next"));
+        let decision = logins.decide(origin("2001:db8:0:ffff::1"), digest, now);
+        assert!(matches!(decision, Decision::Wait(wait) if wait == NETWORK.period));
+        let decision = logins.decide(origin("2001:db9::1"), digest, now);
+        assert!(matches!(decision, Decision::Refuse));
+    }
+
+    /// In a private network, many machines have addresses next to each other. Some with a wrong password must not hold up
+    /// the others, so only each address has a budget there.
+    #[tokio::test(start_paused = true)]
+    async fn private_networks_have_no_budget_together() {
+        let private = [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "127.0.0.1",
+            "169.254.1.1",
+            "::ffff:10.0.0.1",
+            "::1",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+        ];
+        for address in private {
+            assert!(origin(address).is_private(), "{address}");
+        }
+        for address in [
+            "1.1.1.1",
+            "172.32.0.1",
+            "192.169.0.1",
+            "::ffff:1.1.1.1",
+            "2001:db8::1",
+            "0:0:0:1::1",
+        ] {
+            assert!(!origin(address).is_private(), "{address}");
+        }
+
+        let logins = logins();
+        for machine in 1..=50 {
+            exhaust(&logins, &format!("10.0.0.{machine}"));
+        }
+        assert_eq!(
+            attempt(&logins, "10.0.0.200", RIGHT).await,
+            (Ok(Rights::ALL), 0)
+        );
+        // Each still has its own.
+        let waited = attempt(&logins, "10.0.0.1", RIGHT).await;
+        assert_eq!(waited, (Ok(Rights::ALL), 1_000));
+        assert!(logins.lock().networks.is_empty());
+    }
+
+    /// A server that logged in and connects again later the same day isn't held up by others of its network.
+    #[tokio::test(start_paused = true)]
+    async fn an_address_is_known_for_a_day() {
+        let logins = logins();
+        let from = "2001:db8:0:1::1";
+        assert_eq!(attempt(&logins, from, RIGHT).await, (Ok(Rights::ALL), 0));
+        let use_up_network = || {
+            for number in 0..2 * NETWORK.budget {
+                let address = Ipv6Addr::from_bits(0x2001_0db8 << 96 | u128::from(number + 9) << 64);
+                let digest = digest(&logins.key, "", &hash(&number.to_string()));
+                logins.decide(Origin::new(IpAddr::V6(address)), digest, Instant::now());
+            }
+        };
+        sleep(KNOWN_FOR - PERIOD).await;
+        use_up_network();
+        assert_eq!(attempt(&logins, from, RIGHT).await, (Ok(Rights::ALL), 0));
+        // That made it known again.
+        sleep(KNOWN_FOR).await;
+        use_up_network();
+        let (result, waited) = attempt(&logins, from, RIGHT).await;
+        assert!(result.is_err() || waited > 0);
+    }
+
+    /// The counts of networks stay right, and a new address takes the place of one from the fullest.
+    #[test]
+    fn the_fullest_network_gives_up_a_place() {
+        let now = Instant::now();
+        let mut origins = Origins::default();
+        let check = |origins: &Origins| {
+            let mut counts: HashMap<Network, usize> = HashMap::new();
+            for origin in origins.attempts.keys() {
+                *counts.entry(origin.network()).or_default() += 1;
+            }
+            assert_eq!(origins.counts, counts);
+            let by_count = counts.iter().map(|(network, count)| (*count, *network));
+            assert_eq!(origins.by_count, by_count.collect());
+        };
+        origins.forget_from_fullest_network();
+        let addresses = [
+            "1.1.1.1",
+            "2.2.2.1",
+            "2.2.2.2",
+            "2.2.2.3",
+            "2.2.3.1",
+            "2001:db8::1",
+            "2001:db8:0:1::1",
+        ];
+        for address in addresses {
+            origins.get_or_add(origin(address), now).full_at = now + PERIOD;
+            // Twice is the same as once.
+            origins.get_or_add(origin(address), now);
+            check(&origins);
+        }
+        assert_eq!(origins.len(), addresses.len());
+        origins.forget_from_fullest_network();
+        check(&origins);
+        let left = origins
+            .attempts
+            .keys()
+            .filter(|left| left.network() == origin("2.2.2.1").network());
+        assert_eq!(left.count(), 2);
+        assert!(origins.contains(origin("1.1.1.1")) && origins.contains(origin("2.2.3.1")));
+
+        origins.get_or_add(origin("1.1.1.2"), now + PERIOD).full_at = now + PERIOD * 9;
+        origins.clean(now + PERIOD);
+        check(&origins);
+        assert_eq!(
+            origins.attempts.keys().collect::<Vec<_>>(),
+            [&origin("1.1.1.2")]
+        );
+        origins.forget_from_fullest_network();
+        check(&origins);
+        assert_eq!(origins.len(), 0);
     }
 
     #[test]

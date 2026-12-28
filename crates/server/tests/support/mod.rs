@@ -1,16 +1,26 @@
 //! Runs the real server binary for tests that need a separate process.
 
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     net::SocketAddr,
     path::Path,
-    process::{Child, ChildStdout, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
+    thread,
+    time::{Duration, Instant},
 };
+
+/// How long a server may take to start, to stop, or to write what a test waits for. Far more than any needs, also with a
+/// sanitizer, so that a server that hangs fails its test and shows what it wrote.
+const PATIENCE: Duration = Duration::from_secs(5 * 60);
 
 /// A running server process, killed when dropped so a failed test leaves nothing behind.
 pub struct ServerProcess {
     child: Child,
-    output: BufReader<ChildStdout>,
+    /// The lines that it writes. A thread takes them as they come, so that the server never waits for a test to read.
+    lines: Receiver<String>,
+    /// What tests have read of them.
+    read: String,
 }
 
 impl ServerProcess {
@@ -74,8 +84,42 @@ impl ServerProcess {
             .stdout(Stdio::piped())
             .spawn()
             .expect("start server");
-        let output = BufReader::new(child.stdout.take().expect("server output"));
-        Self { child, output }
+        let mut output = BufReader::new(child.stdout.take().expect("server output"));
+        let (sender, lines) = channel();
+        thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                let read = output.read_line(&mut line).expect("read output");
+                if read == 0 || sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            read: String::new(),
+        }
+    }
+
+    /// Returns the next line that the server writes, or `None` once it has exited. Fails the test if it does neither
+    /// until `deadline`.
+    fn next_line(&mut self, deadline: Instant) -> Option<String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.lines.recv_timeout(left) {
+            Ok(line) => {
+                self.read.push_str(&line);
+                Some(line)
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill();
+                panic!(
+                    "the server didn't do what the test waits for within {PATIENCE:?}. It wrote:\n{}",
+                    self.read
+                );
+            }
+        }
     }
 
     /// Waits until the server accepts connections and returns its address.
@@ -134,27 +178,22 @@ impl ServerProcess {
         reason = "each test binary uses a different subset of this module"
     )]
     pub fn read_until(&mut self, texts: &[&str]) -> Result<(usize, String), String> {
+        let deadline = Instant::now() + PATIENCE;
         let mut written = String::new();
-        loop {
-            let start = written.len();
-            if self.output.read_line(&mut written).expect("read output") == 0 {
-                return Err(written);
-            }
-            if let Some(found) = texts
-                .iter()
-                .position(|text| written[start..].contains(text))
-            {
+        while let Some(line) = self.next_line(deadline) {
+            written.push_str(&line);
+            if let Some(found) = texts.iter().position(|text| line.contains(text)) {
                 return Ok((found, written));
             }
         }
+        Err(written)
     }
 
     fn wait_for_address(&mut self, message: &str, field: &str) -> SocketAddr {
-        let mut line = String::new();
+        let deadline = Instant::now() + PATIENCE;
         loop {
-            line.clear();
-            let read = self.output.read_line(&mut line).expect("read output");
-            assert_ne!(read, 0, "server exited before it was ready");
+            let line = self.next_line(deadline);
+            let line = line.expect("server exited before it was ready");
             if line.contains(message) {
                 return line
                     .split_whitespace()
@@ -192,10 +231,11 @@ impl ServerProcess {
         reason = "each test binary uses a different subset of this module"
     )]
     pub fn wait_for_exit(&mut self) -> (ExitStatus, String) {
+        let deadline = Instant::now() + PATIENCE;
         let mut output = String::new();
-        self.output
-            .read_to_string(&mut output)
-            .expect("read output");
+        while let Some(line) = self.next_line(deadline) {
+            output.push_str(&line);
+        }
         (self.child.wait().expect("wait for server"), output)
     }
 }

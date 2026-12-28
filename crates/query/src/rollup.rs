@@ -232,10 +232,12 @@ pub fn read_rollup<S: Source>(
             .map(|(timestamp, summary)| Point::new(timestamp, summary.value(function)))
             .collect(),
     });
+    let series = series.collect();
+    let (explain, incomplete) = budget.answer();
     Ok(QueryResult {
-        series: series.collect(),
-        explain: budget.explain,
-        incomplete: budget.incomplete,
+        series,
+        explain,
+        incomplete,
     })
 }
 

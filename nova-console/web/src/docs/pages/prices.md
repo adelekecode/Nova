@@ -106,4 +106,4 @@ If your source tells you when a price was made, use that as the `time`, and not 
 - **How much was traded** is a metric of its own, such as `trade.volume`. If each point is the amount since the point before, `sum` adds them up for each step.
 - **Several trades in the same millisecond** would replace one another. Write the last price and the added amount of each, or use one point per second.
 - **Numbers are stored exactly as you send them**, as floating-point numbers with about 15 digits. This is right for prices in a chart. An account should be kept in another database, in whole cents.
-- **Don't let Nova be the only place** for prices that you paid for. There are [no backups yet](not-yet).
+- **Don't let Nova be the only place** for prices that you paid for. You [can't make a backup](not-yet#keep-another-copy) in the console.

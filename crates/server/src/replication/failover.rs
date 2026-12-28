@@ -14,7 +14,7 @@
 
 use std::{
     fmt::{self, Write as _},
-    fs::{self, File},
+    fs,
     io::{self, Write},
     net::{IpAddr, ToSocketAddrs, UdpSocket},
     path::{Path, PathBuf},
@@ -67,6 +67,21 @@ const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const MAX_PAUSE: Duration = Duration::from_secs(2);
 /// How much is read at once.
 const READ_BYTES: usize = 16 * 1024;
+/// How long a replica hears no primary before it tries what a takeover needs of the disk. Well before it may stand,
+/// which is after the lease and [`Timing::extra_ms`].
+const TRY_AFTER_SILENCE_MS: Millis = 1_000;
+/// How often it tries meanwhile.
+const TRY_EVERY_MS: Millis = 1_000;
+/// How often it tries while the last trial or takeover failed: more often than it may stand, so that it takes over soon
+/// once there is room.
+const TRY_AGAIN_MS: Millis = 250;
+/// How long a replica doesn't stand after the voters elected it and it couldn't become the primary, the first time, and
+/// at most. The pause doubles with each takeover that fails in a row, so that another replica can win meanwhile.
+const FIRST_TAKEOVER_PAUSE_MS: Millis = 500;
+const MAX_TAKEOVER_PAUSE_MS: Millis = 4_000;
+/// The name of the file that a trial writes next to `REPLICATION`, and its size: one block, as `REPLICATION.new`.
+pub(super) const TRIAL_FILE_NAME: &str = "REPLICATION.try";
+const TRIAL_BYTES: usize = 4096;
 
 /// What automatic failover does.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -470,6 +485,23 @@ impl FailoverReport {
     }
 }
 
+/// Whether this server can store what taking over needs, and when it may stand again after a takeover that failed.
+#[derive(Debug, Default)]
+struct Readiness {
+    /// When the last trial began, by the voter's clock, if one did.
+    tried_at: Option<Millis>,
+    /// Whether a trial runs now.
+    trying: bool,
+    /// Whether a trial ended, and why the last one failed if it did.
+    tried: bool,
+    trial_failed: Option<String>,
+    /// How many takeovers failed in a row, in which term and why the last one did, and until when this server doesn't
+    /// stand.
+    takeovers_failed: u32,
+    takeover_failed: Option<(u64, String)>,
+    stand_after: Millis,
+}
+
 /// A request to stand at once, and where the voter task answers with the term that this replica won.
 struct Stand {
     force: bool,
@@ -500,6 +532,7 @@ pub struct Voting {
     /// Whether `REPLICA PROMOTE ALONE` turned failover off, and the signal for the voter task to stop.
     off: AtomicBool,
     stop: Notify,
+    readiness: Mutex<Readiness>,
     /// Since when tests pretend that the disk hangs.
     #[cfg(test)]
     pub(super) hung_since: Mutex<Option<std::time::Instant>>,
@@ -557,6 +590,7 @@ impl Voting {
             other_version,
             off: AtomicBool::new(false),
             stop: Notify::new(),
+            readiness: Mutex::new(Readiness::default()),
             #[cfg(test)]
             hung_since: Mutex::new(None),
             #[cfg(test)]
@@ -608,6 +642,130 @@ impl Voting {
         self.off.load(Ordering::Acquire)
     }
 
+    fn lock_readiness(&self) -> MutexGuard<'_, Readiness> {
+        self.readiness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether this server may stand as far as the disk goes: the last trial of what taking over needs passed, and no
+    /// pause after a takeover that failed holds it.
+    fn ready_to_stand(&self, now: Millis) -> bool {
+        let readiness = self.lock_readiness();
+        readiness.tried && readiness.trial_failed.is_none() && now >= readiness.stand_after
+    }
+
+    /// Starts a trial of what taking over needs on a thread for blocking work, if this server may stand and one is due:
+    /// once when the voter starts, while it has heard no primary for a while, and more often while the last trial or
+    /// takeover failed. Its result counts from when it ends.
+    fn try_if_due(&self, hub: &Arc<Hub>, node: &Node, now: Millis) {
+        let mut readiness = self.lock_readiness();
+        if !matches!(hub.role(), Role::Replica | Role::HandingOver) {
+            // A replica tries again before it stands, whatever was found before it was something else.
+            if !readiness.trying {
+                *readiness = Readiness::default();
+            }
+            return;
+        }
+        if readiness.takeovers_failed > 0 && now >= readiness.stand_after && node.hears_primary(now)
+        {
+            // Another server is the primary, the old one or a new one, and this one doesn't stand while it hears it.
+            readiness.takeovers_failed = 0;
+            readiness.takeover_failed = None;
+        }
+        if readiness.trying {
+            return;
+        }
+        let since = readiness
+            .tried_at
+            .map_or(Millis::MAX, |at| now.saturating_sub(at));
+        let failing = readiness.trial_failed.is_some() || readiness.takeovers_failed > 0;
+        let due = !readiness.tried
+            || failing && since >= TRY_AGAIN_MS
+            || node.primary_silent_ms(now) >= TRY_AFTER_SILENCE_MS && since >= TRY_EVERY_MS;
+        if !due {
+            return;
+        }
+        readiness.trying = true;
+        readiness.tried_at = Some(now);
+        drop(readiness);
+        let hub = Arc::clone(hub);
+        tokio::task::spawn_blocking(move || {
+            let tried = hub.try_storage();
+            if let Some(voting) = hub.voting.as_ref() {
+                voting.lock_readiness().trying = false;
+                voting.note_trial(tried.as_ref().map_err(|error| format!("{error:#}")).err());
+            }
+        });
+    }
+
+    /// Notes what a trial of what taking over needs found. Once there is room again, a pause after a takeover that
+    /// failed for lack of it ends: the disk was the reason.
+    pub(super) fn note_trial(&self, failed: Option<String>) {
+        let mut readiness = self.lock_readiness();
+        if failed.is_none() && readiness.trial_failed.is_some() {
+            readiness.stand_after = 0;
+        }
+        if let Some(error) = &failed
+            && readiness.trial_failed.is_none()
+        {
+            warn!(
+                error,
+                "this server can't store what taking over needs, so it doesn't stand for primary"
+            );
+        } else if failed.is_none() && readiness.trial_failed.is_some() {
+            info!(
+                "this server can store what taking over needs again, so it may stand for primary"
+            );
+        }
+        readiness.tried = true;
+        readiness.trial_failed = failed;
+    }
+
+    /// Notes that the voters elected this server in `term` and it couldn't become the primary: it doesn't stand for a
+    /// while, which grows with each takeover that fails in a row.
+    fn note_takeover_failed(&self, term: u64, error: String, now: Millis) {
+        let mut readiness = self.lock_readiness();
+        readiness.takeovers_failed = readiness.takeovers_failed.saturating_add(1);
+        let doublings = readiness.takeovers_failed.saturating_sub(1).min(16);
+        let pause = FIRST_TAKEOVER_PAUSE_MS
+            .saturating_mul(1 << doublings)
+            .min(MAX_TAKEOVER_PAUSE_MS);
+        readiness.stand_after = now.saturating_add(pause);
+        readiness.takeover_failed = Some((term, error));
+    }
+
+    /// Notes that this server took over, or follows a primary that the voters chose: nothing holds it back any more.
+    fn note_takeover_over(&self) {
+        let mut readiness = self.lock_readiness();
+        readiness.takeovers_failed = 0;
+        readiness.takeover_failed = None;
+        readiness.stand_after = 0;
+    }
+
+    /// Says why this server doesn't stand as far as the disk goes, if it doesn't.
+    fn not_ready(&self, now: Millis) -> Option<String> {
+        let readiness = self.lock_readiness();
+        if let Some(error) = &readiness.trial_failed {
+            return Some(format!(
+                "this server can't store what taking over needs, so it doesn't stand for primary: {error}"
+            ));
+        }
+        let (term, error) = readiness.takeover_failed.as_ref()?;
+        let left = readiness.stand_after.saturating_sub(now);
+        Some(if left > 0 {
+            format!(
+                "the voters elected this server in term {term}, but it couldn't become the primary: {error}. It \
+                 doesn't stand for {left} ms, so that another replica can take over"
+            )
+        } else {
+            format!(
+                "the voters elected this server in term {term}, but it couldn't become the primary: {error}. It may \
+                 stand again"
+            )
+        })
+    }
+
     /// Turns failover off for good, for `REPLICA PROMOTE ALONE`: writes the file that keeps it off after a restart, then
     /// stops the voter task. Returns `false` if it was off already. Writes a file, so it runs on a thread for blocking
     /// work.
@@ -626,13 +784,33 @@ impl Voting {
                 file,
                 "REPLICA PROMOTE ALONE turned failover off on this server. Delete this file and restart it to vote again"
             )?;
-            file.sync_all()?;
-            if let Some(directory) = path.parent() {
-                File::open(directory)?.sync_all()?;
-            }
-            Ok(())
+            nova_engine::durable::file(&file)?;
+            nova_engine::durable::parent(&path)
         };
-        write().with_context(|| format!("failed to write {}", path.display()))?;
+        if let Err(error) = write() {
+            // A start that finds the file keeps failover off, although the client was told that it is still on.
+            let removed = match fs::remove_file(&path) {
+                Ok(()) => {
+                    nova_engine::durable::step(&path);
+                    // The file may come back after a loss of power if this fails too, as on a full disk.
+                    nova_engine::durable::parent(&path)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            let failed = Err(error).with_context(|| format!("failed to write {}", path.display()));
+            if let Err(error) = removed {
+                warn!(%error, file = %path.display(), "can't remove the file for good");
+                return failed.with_context(|| {
+                    format!(
+                        "failover stays on, but {} couldn't be removed for good ({error}), so it may be off after a \
+                         restart that follows a loss of power",
+                        path.display()
+                    )
+                });
+            }
+            return failed;
+        }
         self.off.store(true, Ordering::Release);
         self.lease_until.store(0, Ordering::Release);
         self.lock_report().mode = FailoverMode::Off;
@@ -1120,8 +1298,9 @@ fn start_links(hub: &Arc<Hub>, plan: &Plan) -> (Outboxes, JoinSet<()>) {
 /// Lets time pass for the voter. A server whose disk has kept writes waiting for `failover_stall_ms` doesn't stand, and
 /// a primary keeps quiet, since it would still get leases and nobody would take over otherwise. Its lease runs out, and
 /// once the disk answers again it asks for one again, which it gets unless the voters chose another primary meanwhile.
+/// It also starts a trial of what taking over needs when one is due.
 fn on_tick(
-    hub: &Hub,
+    hub: &Arc<Hub>,
     voting: &Voting,
     node: &mut Node,
     witness: bool,
@@ -1131,6 +1310,7 @@ fn on_tick(
     if witness {
         return node.tick(now);
     }
+    voting.try_if_due(hub, node, now);
     let plan = &voting.plan;
     let waited = voting.disk_waited(hub);
     let was_stalled = stalled.is_some();
@@ -1169,7 +1349,8 @@ fn refresh_history(hub: &Hub, voting: &Voting, node: &mut Node, witness: bool, s
         return;
     }
     let (history, may_stand) = history_of(hub, &voting.plan, false);
-    node.set_history(history, may_stand && !stalled);
+    let ready = voting.ready_to_stand(voting.now());
+    node.set_history(history, may_stand && !stalled && ready);
     node.set_age(hub.age(voting.plan.max_lag_ms), voting.now());
     node.set_handed_over(hub.role() == Role::HandingOver);
     #[cfg(test)]
@@ -1179,7 +1360,7 @@ fn refresh_history(hub: &Hub, voting: &Voting, node: &mut Node, witness: bool, s
 /// Starts the voter with what this server has and what it stored.
 fn start_node(hub: &Hub, plan: &Plan, state: &ReplicationState, now: Millis) -> Node {
     let witness = state.role == Role::Witness;
-    let (history, may_stand) = history_of(hub, plan, witness);
+    let (history, _) = history_of(hub, plan, witness);
     let stream = if witness {
         plan.stored.map_or(StreamId::NONE, |votes| votes.stream)
     } else {
@@ -1198,7 +1379,8 @@ fn start_node(hub: &Hub, plan: &Plan, state: &ReplicationState, now: Millis) -> 
     };
     let primary = state.role == Role::Primary;
     let mut node = Node::new(setup, votes, primary, history, seed(state), now);
-    node.set_history(history, may_stand);
+    // It stands only once a trial showed that it can store what taking over needs.
+    node.set_history(history, false);
     node.set_handed_over(state.role == Role::HandingOver);
     node
 }
@@ -1330,11 +1512,8 @@ async fn carry_out(
                     .standing
                     .take()
                     .map(|stand| stand.answer.send(Ok((term, term_id))))
-                    && let Err(refusal) = take_over(hub, term, term_id).await
                 {
-                    // The others needn't wait for a lease that this server never uses.
-                    warn!(term, %refusal, "the voters chose this server, but it can't become the primary");
-                    outputs.extend(task.node.release(voting.now()));
+                    outputs.extend(take_over(hub, voting, task.node, term, term_id).await);
                 }
             }
             Output::StepDown { term } => {
@@ -1413,14 +1592,31 @@ fn send(
     }
 }
 
-/// Makes this replica the primary of the term that the voters elected it in.
-async fn take_over(hub: &Arc<Hub>, term: u64, id: TermId) -> Result<(), Refusal> {
-    let message = hub.elect(term, id).await?;
-    info!(
-        message,
-        "the voters chose this server, so it is the primary now"
-    );
-    Ok(())
+/// Makes this replica the primary of the term that the voters elected it in. If it can't, it gives up the lease, and
+/// doesn't stand for a while.
+async fn take_over(
+    hub: &Arc<Hub>,
+    voting: &Voting,
+    node: &mut Node,
+    term: u64,
+    id: TermId,
+) -> Vec<Output> {
+    match hub.elect(term, id).await {
+        Ok(message) => {
+            info!(
+                message,
+                "the voters chose this server, so it is the primary now"
+            );
+            voting.note_takeover_over();
+            Vec::new()
+        }
+        Err(refusal) => {
+            warn!(term, %refusal, "the voters chose this server, but it can't become the primary");
+            voting.note_takeover_failed(term, refusal.message, voting.now());
+            // The others needn't wait for a lease that this server never uses.
+            node.release(voting.now())
+        }
+    }
 }
 
 /// Follows the primary that the voters chose, and answers a request to stand that this ends.
@@ -1436,6 +1632,7 @@ async fn new_primary(
     let address = primary_address(&plan.voters, chosen, address);
     info!(term, primary = %address, place = chosen + 1, "the voters have a new primary");
     if voting.promotes() && chosen != plan.me {
+        voting.note_takeover_over();
         if let Some(stand) = task.standing.take_if(|stand| term > stand.since) {
             let text = format!("the voters chose {address} instead");
             let _ = stand.answer.send(Err(text));
@@ -1560,6 +1757,10 @@ fn note(
         ));
         return;
     }
+    if let Some(text) = voting.not_ready(now) {
+        report.failing = Some(text);
+        return;
+    }
     if let Some(taken) = node.next_term_taken() {
         let by = match taken.by {
             Some(voter) if voter == plan.me => "this server, which didn't win it,".to_owned(),
@@ -1580,6 +1781,28 @@ fn note(
             plan.voters.len()
         )
     });
+}
+
+impl Hub {
+    /// Tries what becoming the primary needs of the disk, before this server stands for primary or asks its primary to
+    /// hand over: writes a small file next to `REPLICATION`, makes it and the directory durable, and removes it. Writes a
+    /// file, so it runs on a thread for blocking work.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the file can't be written or made durable, as on a full disk.
+    pub(super) fn try_storage(&self) -> anyhow::Result<()> {
+        let path = self.directory().join(TRIAL_FILE_NAME);
+        let tried = (|| -> io::Result<()> {
+            let mut file = nova_engine::create_replacing(&path)?;
+            file.write_all(&[0; TRIAL_BYTES])?;
+            nova_engine::durable::file(&file)?;
+            nova_engine::durable::parent(&path)
+        })();
+        // A file that is left behind does no harm, and the next trial replaces it.
+        fs::remove_file(&path).ok();
+        tried.with_context(|| format!("failed to write {}", path.display()))
+    }
 }
 
 /// Keeps a connection to another voter, and sends what the voter task hands it, until the voter task ends.
@@ -1701,12 +1924,10 @@ fn store(path: &Path, votes: &Votes) -> anyhow::Result<()> {
     let write = || -> io::Result<()> {
         let mut file = nova_engine::create_replacing(&temporary)?;
         file.write_all(&votes.encode())?;
-        file.sync_all()?;
+        nova_engine::durable::file(&file)?;
         fs::rename(&temporary, path)?;
-        if let Some(directory) = path.parent() {
-            File::open(directory)?.sync_all()?;
-        }
-        Ok(())
+        nova_engine::durable::step(path);
+        nova_engine::durable::parent(path)
     };
     write().with_context(|| format!("failed to write {}", path.display()))
 }

@@ -8,6 +8,7 @@ mod support;
 
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     fs,
     io::{self, BufRead, BufReader, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -45,6 +46,8 @@ struct Proxy {
     streams: Arc<Mutex<Vec<TcpStream>>>,
     /// How many connections it accepted.
     accepted: Arc<AtomicUsize>,
+    /// How many bytes it passed on, in both directions.
+    passed: Arc<AtomicUsize>,
 }
 
 impl Proxy {
@@ -54,8 +57,9 @@ impl Proxy {
         let fault = Arc::new(Mutex::new(Fault::None));
         let streams = Arc::new(Mutex::new(Vec::new()));
         let accepted = Arc::new(AtomicUsize::new(0));
+        let passed = Arc::new(AtomicUsize::new(0));
         let (accepted_fault, accepted_streams) = (Arc::clone(&fault), Arc::clone(&streams));
-        let count = Arc::clone(&accepted);
+        let (count, all_passed) = (Arc::clone(&accepted), Arc::clone(&passed));
         thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { return };
@@ -71,8 +75,8 @@ impl Proxy {
                     (client.try_clone().unwrap(), server.try_clone().unwrap()),
                     (server, client),
                 ] {
-                    let fault = Arc::clone(&accepted_fault);
-                    thread::spawn(move || pump(from, to, &fault));
+                    let (fault, passed) = (Arc::clone(&accepted_fault), Arc::clone(&all_passed));
+                    thread::spawn(move || pump(from, to, &fault, &passed));
                 }
             }
         });
@@ -81,11 +85,16 @@ impl Proxy {
             fault,
             streams,
             accepted,
+            passed,
         }
     }
 
     fn accepted(&self) -> usize {
         self.accepted.load(Ordering::Relaxed)
+    }
+
+    fn passed(&self) -> usize {
+        self.passed.load(Ordering::Relaxed)
     }
 
     fn set(&self, fault: Fault) {
@@ -104,7 +113,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
+fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>, passed: &AtomicUsize) {
     let mut buffer = vec![0; 64 * 1024];
     loop {
         let now = *lock(fault);
@@ -118,7 +127,12 @@ fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
             buffer.len()
         };
         let read = match from.read(&mut buffer[..wanted]) {
-            Ok(0) | Err(_) => break,
+            // One side that only stops sending, as a replica that receives a copy does, still receives.
+            Ok(0) => {
+                let _ = to.shutdown(Shutdown::Write);
+                return;
+            }
+            Err(_) => break,
             Ok(read) => read,
         };
         if *lock(fault) == Fault::Stall {
@@ -130,6 +144,7 @@ fn pump(mut from: TcpStream, mut to: TcpStream, fault: &Mutex<Fault>) {
         if to.write_all(&buffer[..read]).is_err() {
             break;
         }
+        passed.fetch_add(read, Ordering::Relaxed);
     }
     let _ = from.shutdown(Shutdown::Both);
     let _ = to.shutdown(Shutdown::Both);
@@ -165,17 +180,24 @@ fn connections(status: SocketAddr) -> u64 {
 
 /// Sends commands on one connection, and returns the answer to each.
 fn ask(address: SocketAddr, commands: &[String]) -> Vec<String> {
-    let stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    try_ask(address, commands).unwrap()
+}
+
+/// Does the same, but returns an error if the connection fails, as while the server starts again.
+fn try_ask(address: SocketAddr, commands: &[String]) -> io::Result<Vec<String>> {
+    let stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(PATIENCE))?;
     let mut text = commands.join("\n");
     text.push('\n');
-    (&stream).write_all(text.as_bytes()).unwrap();
+    (&stream).write_all(text.as_bytes())?;
     let mut reader = BufReader::new(stream);
     (0..commands.len())
         .map(|_| {
             let mut answer = String::new();
-            reader.read_line(&mut answer).unwrap();
-            answer.trim_end().to_owned()
+            if reader.read_line(&mut answer)? == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            Ok(answer.trim_end().to_owned())
         })
         .collect()
 }
@@ -189,18 +211,24 @@ fn writes(timestamps: impl IntoIterator<Item = i64>) -> Vec<String> {
 
 /// The points of `cpu`, with their values.
 fn points(address: SocketAddr) -> Vec<(i64, String)> {
-    let answer = ask(address, &[format!("RANGE cpu {} {}", i64::MIN, i64::MAX)]).remove(0);
+    try_points(address).unwrap()
+}
+
+fn try_points(address: SocketAddr) -> io::Result<Vec<(i64, String)>> {
+    let answer = try_ask(address, &[format!("RANGE cpu {} {}", i64::MIN, i64::MAX)])?.remove(0);
     let body = answer
         .strip_prefix("POINTS ")
         .and_then(|rest| rest.split_once(' '))
         .map_or("", |(_, body)| body);
-    body.split(';')
+    let points = body
+        .split(';')
         .filter(|point| !point.is_empty())
         .map(|point| {
             let (timestamp, value) = point.split_once(' ').unwrap();
             (timestamp.parse().unwrap(), value.to_owned())
         })
-        .collect()
+        .collect();
+    Ok(points)
 }
 
 fn timestamps(address: SocketAddr) -> BTreeSet<i64> {
@@ -398,4 +426,311 @@ fn a_replica_whose_link_stalls_connects_again() {
     pair.wait_for_same_points();
     assert_eq!(timestamps(pair.replica).len(), 300);
     assert!(pair.proxy.accepted() > accepted);
+}
+
+/// A request over HTTP that writes the points of these times, and asks the server to close the connection after its
+/// answer.
+#[cfg(feature = "http")]
+fn post(timestamps: impl IntoIterator<Item = i64>) -> (String, String) {
+    let mut body = String::new();
+    for timestamp in timestamps {
+        writeln!(body, "cpu {timestamp} 1.5").unwrap();
+    }
+    let headers = format!(
+        "POST /v1/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    (headers, body)
+}
+
+/// Sends a request and returns everything that arrives until the server closes the connection.
+#[cfg(feature = "http")]
+fn send_request(stream: &mut (impl Read + Write), (headers, body): &(String, String)) -> String {
+    stream.write_all(headers.as_bytes()).unwrap();
+    stream.write_all(body.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut answer = Vec::new();
+    // An encrypted connection may end without saying so first, which is an error for the client, but not here.
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Sends the headers and half of the body, and cuts every connection of the proxy once the server has read them.
+#[cfg(feature = "http")]
+fn cut_in_the_body(proxy: &Proxy, stream: &mut impl Write, (headers, body): &(String, String)) {
+    stream.write_all(headers.as_bytes()).unwrap();
+    stream
+        .write_all(&body.as_bytes()[..body.len() / 2])
+        .unwrap();
+    stream.flush().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    proxy.cut();
+    thread::sleep(Duration::from_millis(300));
+}
+
+/// Writes over HTTP through a link that passes one byte at a time, then through a slow one, and then one that is cut in
+/// the middle of a body: what was answered is stored, the request that was cut stores nothing, and sending it again
+/// stores it.
+#[cfg(feature = "http")]
+#[test]
+fn writes_over_http_behind_a_faulty_link_are_stored_whole() {
+    let directory = tempdir().unwrap();
+    let mut server = spawn(&directory, "http_listen = \"127.0.0.1:0\"\n");
+    let http = server.wait_for_http_address();
+    let address = server.wait_until_ready();
+    let proxy = Proxy::start(http);
+    let connect = || {
+        let stream = TcpStream::connect(proxy.address).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream
+    };
+
+    proxy.set(Fault::OneByte);
+    let answer = send_request(&mut connect(), &post(1..=20));
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    proxy.set(Fault::Delay(Duration::from_millis(20)));
+    let answer = send_request(&mut connect(), &post(21..=40));
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert_eq!(timestamps(address), (1..=40).collect::<BTreeSet<_>>());
+
+    proxy.set(Fault::None);
+    let request = post(41..=60);
+    cut_in_the_body(&proxy, &mut connect(), &request);
+    assert_eq!(timestamps(address), (1..=40).collect::<BTreeSet<_>>());
+    let answer = send_request(&mut connect(), &request);
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert_eq!(timestamps(address), (1..=60).collect::<BTreeSet<_>>());
+}
+
+/// Makes a certificate for `localhost`, and returns the files of it and of its key.
+#[cfg(feature = "tls")]
+fn make_certificate(directory: &TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let parameters = rcgen::CertificateParams::new(["localhost".to_owned()]).unwrap();
+    let certificate = parameters.self_signed(&key).unwrap();
+    let files = (
+        directory.path().join("cert.pem"),
+        directory.path().join("key.pem"),
+    );
+    fs::write(&files.0, certificate.pem()).unwrap();
+    fs::write(&files.1, key.serialize_pem()).unwrap();
+    files
+}
+
+/// Settings that encrypt connections with the certificate.
+#[cfg(feature = "tls")]
+fn encrypted_settings(directory: &TempDir, more: &str) -> String {
+    let (certificate, key) = make_certificate(directory);
+    format!(
+        "tls_cert_file = {:?}\ntls_key_file = {:?}\n{more}",
+        certificate.to_str().unwrap(),
+        key.to_str().unwrap()
+    )
+}
+
+/// Connects to `address` and starts to encrypt what is sent, trusting only the certificate in `directory`. The
+/// handshake happens with the first bytes that are written or read.
+#[cfg(feature = "tls")]
+fn connect_encrypted(
+    directory: &TempDir,
+    address: SocketAddr,
+) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    use rustls::{
+        ClientConfig, ClientConnection, RootCertStore, StreamOwned,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    };
+
+    let mut roots = RootCertStore::empty();
+    let certificate = CertificateDer::from_pem_file(directory.path().join("cert.pem")).unwrap();
+    roots.add(certificate).unwrap();
+    let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let name = ServerName::try_from("localhost").unwrap();
+    let connection = ClientConnection::new(Arc::new(config), name).unwrap();
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
+    StreamOwned::new(connection, stream)
+}
+
+/// Sends commands on an encrypted connection, and returns the answer to each.
+#[cfg(feature = "tls")]
+fn ask_encrypted(
+    stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    commands: &[String],
+) -> Vec<String> {
+    let mut reader = BufReader::new(stream);
+    let mut text = commands.join("\n");
+    text.push('\n');
+    reader.get_mut().write_all(text.as_bytes()).unwrap();
+    reader.get_mut().flush().unwrap();
+    (0..commands.len())
+        .map(|_| {
+            let mut answer = String::new();
+            reader.read_line(&mut answer).unwrap();
+            answer.trim_end().to_owned()
+        })
+        .collect()
+}
+
+/// Encrypted connections through a link that passes one byte at a time, also during the handshake, and through one that
+/// is cut in the middle of a line: every write that was answered is stored, the line that was cut isn't, and the server
+/// goes on.
+#[cfg(feature = "tls")]
+#[test]
+fn encrypted_writes_behind_a_faulty_link_are_stored_whole() {
+    let directory = tempdir().unwrap();
+    let settings = encrypted_settings(&directory, "tls_listen = \"127.0.0.1:0\"\n");
+    let mut server = spawn(&directory, &settings);
+    let encrypted = server.wait_for_tls_address();
+    let address = server.wait_until_ready();
+    let proxy = Proxy::start(encrypted);
+
+    proxy.set(Fault::OneByte);
+    let answers = ask_encrypted(
+        connect_encrypted(&directory, proxy.address),
+        &writes(1..=50),
+    );
+    assert_eq!(answers, vec!["OK"; 50]);
+    proxy.set(Fault::Delay(Duration::from_millis(20)));
+    let answers = ask_encrypted(
+        connect_encrypted(&directory, proxy.address),
+        &writes(51..=60),
+    );
+    assert_eq!(answers, vec!["OK"; 10]);
+
+    proxy.set(Fault::None);
+    let mut stream = connect_encrypted(&directory, proxy.address);
+    stream.write_all(b"WRITE cpu 61 1.5\n").unwrap();
+    let mut answer = String::new();
+    BufReader::new(&mut stream).read_line(&mut answer).unwrap();
+    assert_eq!(answer, "OK\n");
+    stream.write_all(b"WRITE cpu 62 1.").unwrap();
+    stream.flush().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    proxy.cut();
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(timestamps(address), (1..=61).collect::<BTreeSet<_>>());
+    let answers = ask_encrypted(connect_encrypted(&directory, proxy.address), &writes([63]));
+    assert_eq!(answers, ["OK"]);
+}
+
+/// The same over HTTP with encryption: a request that passes one byte at a time is answered and stored, and one that is
+/// cut in the middle of its body stores nothing.
+#[cfg(all(feature = "http", feature = "tls"))]
+#[test]
+fn encrypted_writes_over_http_behind_a_faulty_link_are_stored_whole() {
+    let directory = tempdir().unwrap();
+    let settings = encrypted_settings(
+        &directory,
+        "http_listen = \"127.0.0.1:0\"\nhttp_tls = true\n",
+    );
+    let mut server = spawn(&directory, &settings);
+    let http = server.wait_for_http_address();
+    let address = server.wait_until_ready();
+    let proxy = Proxy::start(http);
+
+    proxy.set(Fault::OneByte);
+    let answer = send_request(
+        &mut connect_encrypted(&directory, proxy.address),
+        &post(1..=20),
+    );
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    proxy.set(Fault::None);
+    let request = post(21..=40);
+    cut_in_the_body(
+        &proxy,
+        &mut connect_encrypted(&directory, proxy.address),
+        &request,
+    );
+    assert_eq!(timestamps(address), (1..=20).collect::<BTreeSet<_>>());
+    let answer = send_request(&mut connect_encrypted(&directory, proxy.address), &request);
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+    assert_eq!(timestamps(address), (1..=40).collect::<BTreeSet<_>>());
+}
+
+/// A new replica gets a full copy of its primary through a slow link that is cut twice in the middle of it. It asks
+/// again, ends with every point of the primary, and leaves nothing of the copies that were cut.
+#[test]
+fn a_copy_that_a_cut_ends_is_sent_again() {
+    const POINTS: usize = 200_000;
+    let directories = [tempdir().unwrap(), tempdir().unwrap()];
+    let settings = "replication = true\nreplication_log_bytes = 0\nmax_segment_points = 1000\n";
+    let (_primary, primary) = start(&directories[0], settings);
+    let batches: Vec<_> = (0..POINTS)
+        .step_by(500)
+        .map(|first| {
+            let mut command = "BATCH".to_owned();
+            for point in first..first + 500 {
+                // Values that don't compress to almost nothing, so that the copy has a size.
+                let value = f64::from(u32::try_from(point).unwrap()).sqrt();
+                write!(command, " cpu {point} {value}").unwrap();
+            }
+            command
+        })
+        .collect();
+    assert_eq!(ask(primary, &batches), vec!["OK"; batches.len()]);
+    let expected = points(primary);
+    assert_eq!(expected.len(), POINTS);
+
+    let proxy = Proxy::start(primary);
+    proxy.set(Fault::Delay(Duration::from_millis(50)));
+    let settings = format!(
+        "replica_of = \"{}\"\nreplica_name = \"replica\"\n",
+        proxy.address
+    );
+    let mut replica = spawn(&directories[1], &settings);
+    // Each copy is far larger than what passes before a cut.
+    let size = bytes_in(&directories[0].path().join("data"));
+    assert!(size > 1024 * 1024, "a copy of {size} bytes");
+    for _ in 0..2 {
+        let from = proxy.passed();
+        wait_until("a part of the copy", || proxy.passed() > from + 256 * 1024);
+        proxy.cut();
+    }
+    proxy.set(Fault::None);
+    let mut address = replica.wait_until_ready();
+    let started = Instant::now();
+    loop {
+        match try_points(address) {
+            Ok(found) if found == expected => break,
+            // It starts again to put the copy in place, and may listen on another port then.
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                address = replica.wait_until_ready();
+                continue;
+            }
+            // Points are missing, or it stopped while it answered.
+            _ => {}
+        }
+        assert!(
+            started.elapsed() < PATIENCE,
+            "the replica lacks points of the primary"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(proxy.accepted() > 2);
+    let data = directories[1].path().join("data");
+    // COPIED stays: it says which copy the data came from.
+    for name in ["incoming", "installing", "MOVING-COPY"] {
+        assert!(!data.join(name).exists(), "{name} is left");
+    }
+}
+
+/// Counts the bytes of all files in a directory and those in it.
+fn bytes_in(directory: &std::path::Path) -> u64 {
+    let entries = fs::read_dir(directory).unwrap();
+    entries
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                bytes_in(&entry.path())
+            } else {
+                metadata.len()
+            }
+        })
+        .sum()
 }

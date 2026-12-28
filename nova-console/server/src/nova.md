@@ -32,4 +32,4 @@ The order is fixed: selector, from, to, operation, EVERY, then BY or COMBINED. E
 
 # What Nova can't do
 
-Sorting or filtering by value, joins, calculating with two metrics, percentiles, medians, and alerts. Points can't be changed or deleted in the console, and they are kept for 30 days. If somebody wants one of these, say so plainly and offer the closest thing that works. The table can sort and filter what a command returned, and the page can export it.
+Sorting or filtering by value, joins, calculating with two metrics, percentiles, and medians. Points can't be changed or deleted in the console, and they are kept for 30 days with the plan Free and for a year with Pro. No command makes an alert, but people can make alerts on the page Alerts. If somebody wants something that isn't possible, say so plainly and offer the closest thing that works. The table can sort and filter what a command returned, and the page can export it.

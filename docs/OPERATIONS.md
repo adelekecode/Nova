@@ -152,6 +152,11 @@ others. The values can stay longer if
 
 - the server isn't running, or the disk is full or failing. `nova_failing` shows that.
 - a file is damaged. [Repairing it](#repairing-damaged-segments) removes its deleted points too.
+- logs are kept in `kept-logs/`, for replicas (`replication_log_bytes`) or [for restores to a chosen
+  moment](#restoring-to-a-chosen-moment) (`log_archive_max_bytes`). They have the points as they were written, and go by
+  size and not by age: the oldest go once newer ones take their room. If both are on, the larger limit counts. A smaller
+  one lets them go sooner, and leaves less for a replica that was away and for restores. Once neither is on, the logs
+  that are there stay until space runs short. `kept_log_file_bytes` in `/status` shows how much there is.
 
 `nova_deletions_waiting` and `deletions_waiting` in `/status` count the deletions that aren't finished. Until then,
 their points and series still count in `nova_points` and `nova_series`. Each deletion is logged with its series and range.
@@ -228,7 +233,10 @@ file can't contain it either.
 - Programs log in with [`AUTH`](COMMANDS.md#logging-in) or the password setting of their Redis client, and over HTTP
   [with each request](HTTP.md#passwords).
 - After 10 wrong passwords from one address, Nova checks only one per second from there. Others don't notice, but
-  clients behind the same proxy count as one address. The log has a line about it at most once a minute, and
+  clients behind the same proxy count as one address. All addresses of a network, which are those with the same first
+  24 bits, or 48 bits of IPv6, can try 100 together, and then ten per second. That doesn't hold up an address from which
+  a user logged in during the last day, and private addresses, such as 10.0.0.1, have no such limit together. The log has
+  a line about wrong passwords from an address at most once a minute, and
   `nova_errors_total` counts them with the codes `WRONGPASS` and `TOO_MANY_ATTEMPTS`.
 - A client has 10 seconds to log in. At most 128 connections, and half of those that Nova allows (`max_connections`),
   can be waiting for that.
@@ -268,8 +276,9 @@ nobody can find the password with it.
 
 - **No right includes another.** Someone with only `admin` can't read points, so give all three to whoever needs them, as
   in `--rights read,write,admin`. Everything else is refused with `NOPERM` and names the missing right.
-- **Rights are for the whole database.** They can't be limited to some series. Someone with `write` can also replace
-  points that exist, and find out with `TS.CREATE` whether a series exists.
+- **Rights are for every metric**, unless `metrics` limits a user [to some of them](#users), as described below. They
+  can't be limited to series with certain labels. Someone with `write` can also replace points that exist, and find out
+  with `TS.CREATE` whether a series exists.
 - **`replicate` is for servers of the same operator.** It reads every point, and it moves the role of the primary: a
   replica that takes over stops the writes of the primary, which then hands over. Should the replica not finish, a
   primary without `failover = "on"` accepts no writes until `REPLICA PROMOTE FORCE`, since only voters could tell whether
@@ -393,7 +402,7 @@ The file has one JSON object per line, for the commands and not for refusals:
 ```
 
 - **A line is on the disk before the client has its answer.** Only the client of that command waits for it. Points are
-  written and read as before.
+  written and read as before. Lines of several clients that wait at the same time share one synchronization.
 - **It takes a limited amount of space.** Before it would grow beyond `audit_file_bytes`, it gets `.1` at the end of its
   name, in place of an earlier one. So keep room for twice as much, or let another program move it away earlier. Nova
   creates a new one by itself.
@@ -401,8 +410,9 @@ The file has one JSON object per line, for the commands and not for refusals:
   out of a full disk. `/status` then has [a problem](guides/problems/audit-file-failed.md), and
   `nova_failing{task="audit_file"}` is 1.
 - When the server stops, it doesn't wait for the file. The last command may then only be in the log.
-- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory. The
-  file can't be a symbolic link. Each server needs one of its own.
+- Nova creates it so that only its own user can read it. Its directory has to exist and mustn't be the data directory.
+  Only Nova's user should be able to write to that directory, as whoever can could replace the file. The file can't be a
+  symbolic link, or have another name as well. Each server needs one of its own.
 - `nova-server repair --apply` and `nova-server restore` also add a line. They have no user and the number 0, and the
   result `FAILED` if they didn't succeed.
 
@@ -534,6 +544,7 @@ fast they do:
 | `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
 | `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
 | `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
+| `nova_http_bodies_too_slow_total` | Bodies of requests over HTTP held their memory for as long as `client_idle_timeout_ms`, or less while memory is short, and hadn't arrived completely although other requests waited for room. They got the status 503 with the code `MEMORY_LIMIT` |
 
 `/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
 `request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.
@@ -1256,8 +1267,9 @@ If `max_query_memory_bytes` isn't set:
 | 64 | 1 GiB | 4 | 128 MiB |
 | 64 | 64 GiB | 32 | 8 GiB |
 
-The system reports slightly less memory than a machine has, so the number can be one lower. The text of an answer counts
-toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
+The system reports slightly less memory than a machine has, so the number can be one lower. A query counts each list it
+makes before it makes it, also the list of the series it finds, so one that selects too many series for its memory is
+refused with `MEMORY_LIMIT` before it takes that memory. The text of an answer counts toward `max_query_memory_bytes` too, so a query is refused with `MEMORY_LIMIT` if its answer doesn't fit. What the client
 asked for doesn't count toward it while the query runs. That is at most the largest request, as Nova keeps it, times the
 number of queries that run at once.
 
@@ -1362,8 +1374,9 @@ if a read of the last 10 minutes isn't answered.
 **What Nova does by itself.** On Linux:
 
 - It lowers its limits to fit: 256 MiB for series and points (`max_memory_bytes`), 32 MiB for each query, 4 queries at
-  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB at
-  most, half of the memory.
+  once, 64 MiB for answers that wait for clients, and 64 MiB for bodies of requests over HTTP. That is 512 MiB, half
+  of the memory. Queries that wait for others and requests that have only partly arrived can use about 21 MiB each on
+  top of that.
 - It gives the pages that it freed back to the system, with a thread of jemalloc.
 - It watches how much memory is left and goes up the levels as other programs take memory, and down again when they
   give it back.

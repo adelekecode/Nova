@@ -218,6 +218,12 @@ impl SegmentMerge {
         self.left_out.deleted
     }
 
+    /// Returns how many series the new segment has so far, each once however many inputs have it.
+    #[must_use]
+    pub const fn series(&self) -> usize {
+        self.writer.series()
+    }
+
     /// Makes the new segment durable under its final name and opens it. Returns `None` if it would be
     /// empty, since every point was left out.
     ///

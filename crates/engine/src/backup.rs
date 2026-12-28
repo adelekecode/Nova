@@ -3,6 +3,7 @@
 //! `docs/rfcs/0020-backup-and-restore.md` describes the steps, and why nothing that was confirmed is missing.
 
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -13,9 +14,9 @@ use std::{
 };
 
 use nova_storage::{
-    Backup, BackupState, BackupWriter, Gap, GapFault, RequiredFiles, Segment as DiskSegment,
-    SegmentFile, StorageError, StoredDeletion, StoredRules, UnusableSegment, Wal, disk_space,
-    is_backup_name,
+    Backup, BackupState, BackupWriter, CopiedSegment, Gap, GapFault, LackingBlock, RequiredFiles,
+    Segment as DiskSegment, SegmentFile, StorageError, StoredDeletion, StoredRules,
+    UnusableSegment, Wal, disk_space, is_backup_name,
 };
 use tracing::{info, warn};
 
@@ -209,6 +210,44 @@ struct Captured {
     left_out: u64,
     /// What has expired. Damage to it doesn't count.
     cutoffs: Cutoffs,
+}
+
+/// What a backup found while it copied segments.
+struct Findings {
+    /// Where the blocks start that notes are about, by segment and offset.
+    noted: HashSet<(u64, u64)>,
+    /// How many notes of blocks there are.
+    notes_of_blocks: usize,
+    /// Whether the log said that parts are read again only once.
+    is_told_once: bool,
+    /// See [`BackupReport::unusable`].
+    unusable: Vec<PathBuf>,
+}
+
+impl Findings {
+    fn of(notes: &[Gap]) -> Self {
+        let places: HashSet<_> = notes
+            .iter()
+            .filter_map(|note| note.block.map(|offset| (note.segment, offset)))
+            .collect();
+        Self {
+            notes_of_blocks: places.len(),
+            noted: places,
+            is_told_once: false,
+            unusable: Vec::new(),
+        }
+    }
+}
+
+/// Returns a note that says what two notes without a block of one segment say, as [`gaps::fit`] joins them.
+fn joined(rest: Gap, note: &Gap) -> Gap {
+    Gap {
+        start: rest.start.min(note.start),
+        end: rest.end.max(note.end),
+        points: rest.points.saturating_add(note.points),
+        noticed_ms: rest.noticed_ms.min(note.noticed_ms),
+        ..rest
+    }
 }
 
 /// A segment without its index, which would take up memory until everything is copied.
@@ -451,7 +490,7 @@ impl Shared {
         let bytes = bytes.sum();
         self.check_room_for_backup(directory, bytes)?;
         self.backups.set_total(bytes);
-        let mut unusable = Vec::new();
+        let mut findings = Findings::of(&captured.gaps);
         let mut looked_at = Instant::now();
         while !captured.segments.is_empty() {
             // Files that the database doesn't need anymore take up space until they are copied.
@@ -483,17 +522,20 @@ impl Shared {
             );
             let copied = copied.map_err(on_backup_disk)?;
             stopped?;
-            if copied.is_some_and(|copied| !copied.is_original_usable) {
-                let path = segment.path();
-                warn!(
-                    path = %path.display(),
-                    "a segment and the copy of its index are damaged, so its points can't be read anymore after this \
-                     server stops. Don't stop it before the backup is complete"
+            if let Some(copied) = &copied {
+                let only_once = writer.reads_again_only_once();
+                self.after_copy(
+                    &segment,
+                    copied,
+                    only_once,
+                    &mut captured.gaps,
+                    &mut findings,
                 );
-                unusable.push(path.to_owned());
             }
             self.reach(Stage::BackupSegmentCopied)?;
         }
+        // After the segments, so that the notes also name the blocks that the copy lacks.
+        self.add_notes(&mut writer, &mut captured)?;
         let first_log = captured.state.first_log;
         // Where the logs after the backup begin, if they have positions, as those of an archive have.
         let first = logs::path(&self.directory, first_log);
@@ -510,7 +552,7 @@ impl Shared {
             first_log,
             path: directory.join(name),
             contents,
-            unusable,
+            unusable: findings.unusable,
             took: started.elapsed(),
         }))
     }
@@ -537,13 +579,117 @@ impl Shared {
                 self.check_backup_is_wanted()?;
             }
         }
-        if !captured.gaps.is_empty() {
-            let generation = self.gaps.next_generation();
-            writer
-                .add_gaps(generation, &captured.gaps, captured.left_out)
-                .map_err(on_backup_disk)?;
-        }
         Ok(())
+    }
+
+    /// Adds the notes of what the backup lacks, if there are any.
+    fn add_notes(
+        &self,
+        writer: &mut BackupWriter,
+        captured: &mut Captured,
+    ) -> Result<(), EngineError> {
+        if captured.gaps.is_empty() {
+            return Ok(());
+        }
+        let generation = self.gaps.next_generation();
+        let notes = gaps::fit(std::mem::take(&mut captured.gaps));
+        writer
+            .add_gaps(generation, &notes, captured.left_out)
+            .map_err(on_backup_disk)?;
+        captured.state.required = captured.state.required.with(RequiredFiles::GAPS);
+        Ok(())
+    }
+
+    /// Notes what the copy of a segment lacks, and says what else it found.
+    fn after_copy(
+        &self,
+        segment: &DiskSegment,
+        copied: &CopiedSegment,
+        only_once: bool,
+        notes: &mut Vec<Gap>,
+        findings: &mut Findings,
+    ) {
+        self.note_lacking(segment, &copied.lacking, notes, findings);
+        if copied.has_unread_part && only_once && !findings.is_told_once {
+            findings.is_told_once = true;
+            warn!(
+                "the disk couldn't read parts of several segments, so the backup reads parts of the others again only \
+                 once, without a pause, and leaves out those that it can't read then"
+            );
+        }
+        if !copied.is_original_usable {
+            let path = segment.path();
+            warn!(
+                path = %path.display(),
+                "a segment and the copy of its index are damaged, so its points can't be read anymore after this \
+                 server stops. Don't stop it before the backup is complete"
+            );
+            findings.unusable.push(path.to_owned());
+        }
+    }
+
+    /// Adds notes of the blocks of a segment that its copy lacks to those of the backup, unless they have them. The
+    /// database notes them too, as a query does, and reads them again later. Once the backup has as many notes of
+    /// blocks as it keeps, the others of the segment become one note without a block, as [`gaps::fit`] would make
+    /// them, and the database doesn't note them. The blocks come in the order of the index, so that one walk through
+    /// the segment finds them all.
+    fn note_lacking(
+        &self,
+        segment: &DiskSegment,
+        lacking: &[LackingBlock],
+        notes: &mut Vec<Gap>,
+        findings: &mut Findings,
+    ) {
+        let Some(&first) = lacking.first() else {
+            return;
+        };
+        debug_assert!(lacking.is_sorted_by_key(|lacking| (lacking.series, lacking.block)));
+        let noticed_ms = self.now().wall;
+        let mut first_offset = None;
+        let mut rest: Option<Gap> = None;
+        let mut wanted = lacking.iter().peekable();
+        for (position, series) in segment.series().enumerate() {
+            let mut blocks = series.blocks(i64::MIN, i64::MAX).enumerate();
+            while let Some(lacking) = wanted.next_if(|next| next.series == position) {
+                let Some((_, block)) = blocks.find(|(at, _)| *at == lacking.block) else {
+                    continue;
+                };
+                let offset = block.file_range().start;
+                first_offset.get_or_insert(offset);
+                let Some(note) = gaps::gap_of(&block, lacking.fault, noticed_ms) else {
+                    continue;
+                };
+                if findings.notes_of_blocks >= gaps::MAX_NARROW {
+                    rest = Some(match rest {
+                        Some(rest) => joined(rest, &note),
+                        None => Gap {
+                            block: None,
+                            series: None,
+                            summary: None,
+                            ..note
+                        },
+                    });
+                    continue;
+                }
+                self.gaps.suspect(&block, lacking.fault, noticed_ms);
+                if findings.noted.insert((note.segment, offset)) {
+                    findings.notes_of_blocks += 1;
+                    notes.push(note);
+                }
+            }
+            if wanted.peek().is_none() {
+                break;
+            }
+        }
+        notes.extend(rest);
+        warn!(
+            path = %segment.path().display(),
+            blocks = lacking.len(),
+            first_offset,
+            fault = ?first.fault,
+            "blocks of a segment can't be copied, so the copy lacks them, and its notes say so"
+        );
+        self.report_new_gaps();
     }
 
     /// Waits until all logs before one have moved to segments.

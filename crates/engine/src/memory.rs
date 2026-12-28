@@ -847,10 +847,24 @@ impl Memory {
     }
 
     /// Inserts points in order.
-    pub fn insert(&mut self, points: impl IntoIterator<Item = (SeriesId, Point)>) {
+    ///
+    /// `arrived` is the time of the wall clock, or `None` if nobody knows when they arrived.
+    pub fn insert(
+        &mut self,
+        points: impl IntoIterator<Item = (SeriesId, Point)>,
+        arrived: Option<i64>,
+    ) {
+        let earlier = if self.active.is_empty() {
+            arrived
+        } else {
+            self.active.arrived
+        };
         for (id, point) in points {
             self.active.insert(id, &point);
         }
+        self.active.arrived = earlier
+            .zip(arrived)
+            .map(|(earlier, arrived)| earlier.min(arrived));
         if self.active.first_at.is_none() && !self.active.is_empty() {
             self.active.first_at = Some(Instant::now());
         }
@@ -1107,6 +1121,8 @@ pub struct Segment {
     log: u64,
     /// When the first point arrived.
     first_at: Option<Instant>,
+    /// The earliest time that the wall clock had when a point arrived. Not set if nobody knows, as for points from a log.
+    arrived: Option<i64>,
 }
 
 impl Segment {
@@ -1122,6 +1138,16 @@ impl Segment {
     /// Returns the latest timestamp of any point.
     pub const fn newest(&self) -> Option<i64> {
         self.newest
+    }
+
+    /// Returns the earliest timestamp of any point.
+    pub const fn oldest(&self) -> Option<i64> {
+        self.oldest
+    }
+
+    /// Returns the earliest time that the wall clock had when a point arrived, if it is known for all of them.
+    pub const fn arrived(&self) -> Option<i64> {
+        self.arrived
     }
 
     /// Returns the point of one series with the latest timestamp up to `end`.
@@ -1414,7 +1440,7 @@ mod tests {
     use super::{Memory, MemoryLimits, Segment, merge};
 
     fn insert(memory: &mut Memory, id: SeriesId, timestamp: i64, value: f64) {
-        memory.insert([(id, Point::new(timestamp, value))]);
+        memory.insert([(id, Point::new(timestamp, value))], None);
         if memory.is_full() {
             memory.seal(None, None, None);
         }

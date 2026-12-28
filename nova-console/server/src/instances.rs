@@ -74,6 +74,8 @@ const READING: usize = 5;
 /// Of each database. More wait, as Nova has room for 64 connections, which are for writes as well.
 const ANSWERS_AT_ONCE: usize = 16;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Nova ends a question by itself after the time of the plan, and says so. The console waits this much longer for it.
+const MARGIN: Duration = Duration::from_secs(5);
 /// A database that is just being started again is mostly back after these.
 const PAUSES: [Duration; 3] = [
     Duration::from_millis(50),
@@ -708,23 +710,7 @@ impl Instances {
             }
         };
         info!(database = %id, %address, "a database is running");
-        let instance = Arc::new(Instance {
-            client,
-            address,
-            password,
-            data_dir,
-            disk: Mutex::new((0, None)),
-            writes: RateLimit::new(limits.writes_per_second),
-            reads: RateLimit::new(limits.reads_per_second),
-            answers: Share::default(),
-            places: Semaphore::new(ANSWERS_AT_ONCE),
-            limits,
-            live: Live::default(),
-            points_written: AtomicU64::new(0),
-            queries: AtomicU64::new(0),
-            answer_us: AtomicU64::new(0),
-            slowest_us: AtomicU64::new(0),
-        });
+        let instance = Arc::new(Instance::new(client, address, password, data_dir, limits));
         let (stop, stopped) = oneshot::channel();
         tokio::spawn(self.watch(id, attempt, child, stopped, readers, log));
         Ok((instance, stop))
@@ -777,13 +763,34 @@ impl Instances {
 }
 
 impl Instance {
+    fn new(
+        client: Client,
+        address: String,
+        password: String,
+        data_dir: PathBuf,
+        limits: &'static Limits,
+    ) -> Self {
+        Self {
+            client,
+            address,
+            password,
+            data_dir,
+            disk: Mutex::new((0, None)),
+            writes: RateLimit::new(limits.writes_per_second),
+            reads: RateLimit::new(limits.reads_per_second),
+            answers: Share::default(),
+            places: Semaphore::new(ANSWERS_AT_ONCE),
+            limits,
+            live: Live::default(),
+            points_written: AtomicU64::new(0),
+            queries: AtomicU64::new(0),
+            answer_us: AtomicU64::new(0),
+            slowest_us: AtomicU64::new(0),
+        }
+    }
+
     /// Sends one line and returns the line that Nova answers. For commands that Nova's client doesn't have.
     pub async fn ask(&self, command: &str) -> Result<String, nova_client::Error> {
-        // Whatever follows a line break would be a command of its own, with all rights. Nothing that is sent here has one.
-        if command.contains(['\n', '\r']) {
-            let error = io::Error::new(io::ErrorKind::InvalidInput, "a command is one line");
-            return Err(nova_client::Error::Lost(Arc::new(error)));
-        }
         let mut held = Share::of_console().begin();
         self.exchange(command, &mut held)
             .await
@@ -796,10 +803,23 @@ impl Instance {
             })
     }
 
+    /// Everything that is sent as text goes through here.
     async fn exchange(&self, command: &str, held: &mut Held) -> Result<String, Failed> {
+        // Whatever follows a line break would be a command of its own, with all rights. Nothing that is sent here has one.
+        if command.contains(['\n', '\r']) {
+            return Err(nova_client::Error::Invalid("a command is one line").into());
+        }
         let stream = timeout(ANSWER_TIMEOUT, TcpStream::connect(&self.address));
         let stream = stream.await.map_err(|_| nova_client::Error::Timeout)?;
-        exchange(stream.map_err(lost)?, &self.password, command, held).await
+        let patience = patience(self.limits);
+        exchange(
+            stream.map_err(lost)?,
+            &self.password,
+            command,
+            patience,
+            held,
+        )
+        .await
     }
 
     /// The answer to a command that only reads. It takes the memory for it while it arrives, and waits if there is
@@ -890,18 +910,24 @@ impl From<nova_client::Error> for Failed {
     }
 }
 
-/// Logs in, sends one line, and returns the answer to it.
+/// How long an answer can take until it begins.
+fn patience(limits: &Limits) -> Duration {
+    ANSWER_TIMEOUT.max(Duration::from_millis(limits.query_ms) + MARGIN)
+}
+
+/// Logs in, sends one line, and returns the answer to it, which has to begin within `patience`.
 async fn exchange(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     password: &str,
     command: &str,
+    patience: Duration,
     held: &mut Held,
 ) -> Result<String, Failed> {
     let request = format!("AUTH {password}\n{command}\n");
     // A server without a place for this connection closes it at once, so sending can fail. What it said is still there.
     let sent = stream.write_all(request.as_bytes()).await;
     let mut answers = BufReader::with_capacity(64 * 1024, stream);
-    let mut login = match (next_answer(&mut answers, held).await, sent) {
+    let mut login = match (next_answer(&mut answers, ANSWER_TIMEOUT, held).await, sent) {
         (Ok(login), _) => login,
         (Err(_), Err(error)) => return Err(lost(error).into()),
         (Err(error), Ok(())) => return Err(error),
@@ -918,7 +944,7 @@ async fn exchange(
         warn!(answer = login, "a database refused the console");
         return Err(lost(io::Error::new(io::ErrorKind::ConnectionRefused, login)).into());
     }
-    let answer = next_answer(&mut answers, held).await?;
+    let answer = next_answer(&mut answers, patience, held).await?;
     match answer.strip_prefix("ERR ") {
         Some(error) => {
             let (code, message) = error.split_once(' ').unwrap_or((error, ""));
@@ -933,11 +959,13 @@ async fn exchange(
 /// While there is no room for more of it, the rest stays with Nova, which has limits of its own.
 async fn next_answer(
     answers: &mut (impl AsyncBufRead + Unpin),
+    mut patience: Duration,
     held: &mut Held,
 ) -> Result<String, Failed> {
     let mut line = Vec::new();
     loop {
-        let part = timeout(ANSWER_TIMEOUT, answers.fill_buf()).await;
+        let part = timeout(patience, answers.fill_buf()).await;
+        patience = ANSWER_TIMEOUT;
         let part = part.map_err(|_| nova_client::Error::Timeout)?;
         let part = part.map_err(lost)?;
         if part.is_empty() {
@@ -1165,21 +1193,25 @@ mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
+        sync::{Arc, Mutex},
         time::{Duration, Instant},
     };
 
-    use nova_client::Error;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use nova_client::{Client, Error};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        time::sleep,
+    };
     use uuid::Uuid;
 
     use super::{Failed, refused};
     use crate::room::{Held, Share};
 
-    use crate::error::ApiError;
+    use crate::{error::ApiError, limits::Plan};
 
     use super::{
-        Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES, SAID_AGAIN, State, Trouble,
-        Why, error_in, exchange, is_logged, pause,
+        ANSWER_TIMEOUT, Instance, Instances, LONGEST_PAUSE, MAX_ANSWER_BYTES, MIN_PASSWORD_BYTES,
+        SAID_AGAIN, State, Trouble, Why, error_in, exchange, is_logged, lock, patience, pause,
     };
 
     /// Makes a program in `folder` that answers `--help` as Nova does, and otherwise runs `then`. It can be run once
@@ -1381,7 +1413,7 @@ mod tests {
             server.read_to_string(&mut asked).await.ok();
             asked
         });
-        let answer = exchange(console, "secret", "LIST METRICS", held).await;
+        let answer = exchange(console, "secret", "LIST METRICS", ANSWER_TIMEOUT, held).await;
         assert_eq!(served.await.unwrap(), "AUTH secret\nLIST METRICS\n");
         answer
     }
@@ -1395,6 +1427,64 @@ mod tests {
             panic!("{refused}");
         };
         assert_eq!((&*code, &*message), ("SCAN_LIMIT", "too much"));
+    }
+
+    /// Whatever follows a line break would be a command of its own.
+    #[tokio::test]
+    async fn only_one_line_is_sent() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let answer = match line.split(' ').next() {
+                            Some("AUTH") => "OK\n",
+                            Some("HELLO") => "ERR UNKNOWN_COMMAND HELLO\n",
+                            _ => "PONG\n",
+                        };
+                        lock(&seen).push(line);
+                        write.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        let client = Client::connect(&*address).await.unwrap();
+        let limits = Plan::Free.limits();
+        let instance = Instance::new(client, address, "secret".into(), PathBuf::new(), limits);
+        lock(&asked).clear();
+        let mut held = Share::default().begin();
+        for command in ["PING\nFLUSHALL", "PING\rFLUSHALL", "PING\n"] {
+            let refused = instance.read(command, &mut held).await.unwrap_err();
+            assert_eq!(refused.status.as_u16(), 400, "{command:?}");
+            assert!(instance.ask(command).await.is_err(), "{command:?}");
+        }
+        assert!(lock(&asked).is_empty());
+        assert_eq!(instance.read("PING", &mut held).await.unwrap(), "PONG");
+        assert_eq!(*lock(&asked), ["AUTH secret", "PING"]);
+    }
+
+    #[tokio::test]
+    async fn an_answer_can_begin_as_late_as_the_plan_allows() {
+        assert_eq!(patience(Plan::Free.limits()), Duration::from_secs(15));
+        assert_eq!(patience(Plan::Pro.limits()), Duration::from_secs(25));
+        for (late, is_answered) in [(10, true), (900, false)] {
+            let (console, mut server) = tokio::io::duplex(1024);
+            let served = tokio::spawn(async move {
+                server.write_all(b"OK\n").await.unwrap();
+                sleep(Duration::from_millis(late)).await;
+                let _ = server.write_all(b"PONG\n").await;
+            });
+            let (patience, mut held) = (Duration::from_millis(300), Share::default().begin());
+            let answer = exchange(console, "secret", "PING", patience, &mut held).await;
+            assert_eq!(answer.is_ok(), is_answered, "{late}: {answer:?}");
+            served.await.unwrap();
+        }
     }
 
     /// Otherwise what is wrong with the console looks like a mistake in the command.

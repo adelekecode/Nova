@@ -289,6 +289,9 @@ async fn guests_get_little_time_and_memory() {
     let mut slow = server.connect().await;
     let started = Instant::now();
     slow.ask_line("PING", &format!("ERR {NOAUTH}")).await;
+    // A reset doesn't make the time longer either.
+    let mut resetting = server.connect().await;
+    resetting.ask(&resp("RESET"), "+RESET\r\n").await;
 
     let mut long = server.connect().await;
     long.send(&"x".repeat(2_000)).await;
@@ -309,12 +312,34 @@ async fn guests_get_little_time_and_memory() {
     let mut last = String::new();
     while started.elapsed() < Duration::from_secs(9) {
         slow.ask_line("PING", &format!("ERR {NOAUTH}")).await;
+        resetting.ask(&resp("RESET"), "+RESET\r\n").await;
         sleep(Duration::from_millis(500)).await;
     }
     last += &slow.rest().await;
     assert_eq!(last, format!("ERR {NOAUTH}\n"));
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_secs(9) && elapsed < Duration::from_secs(20));
+    // One that keeps resetting is closed at the same time.
+    let mut answer = [0; 8];
+    while started.elapsed() < Duration::from_secs(15) {
+        if resetting
+            .0
+            .write_all(resp("RESET").as_bytes())
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let read = timeout(PATIENCE, resetting.0.read(&mut answer)).await;
+        match read.expect("an answer in time") {
+            Ok(8) if &answer == b"+RESET\r\n" => sleep(Duration::from_millis(500)).await,
+            _ => break,
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "a reset gave more time"
+    );
 }
 
 #[tokio::test]

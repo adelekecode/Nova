@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env,
     fs::{self, File, OpenOptions},
+    hash::{DefaultHasher, Hash as _, Hasher as _},
     io::{self, Read as _, Seek as _, Write as _},
     mem,
     ops::Range,
@@ -54,7 +55,24 @@ const DATABASE: &str = "new/database";
 const RESERVE: &str = "RESERVE";
 
 /// Files and directories by their paths. Directories have no contents.
-type Tree = BTreeMap<PathBuf, Option<Vec<u8>>>;
+type Tree = BTreeMap<PathBuf, Option<Bytes>>;
+
+/// The contents of a file. Shared, since most files are the same in thousands of images, which would take gigabytes.
+type Bytes = Arc<Vec<u8>>;
+
+/// The images that were there before, by a hash of all of their contents, since the contents themselves take far more
+/// memory. Two images with the same hash are so unlikely that no run ever leaves one out.
+#[derive(Default)]
+struct Known(HashSet<u64>);
+
+impl Known {
+    /// Returns whether the image is new.
+    fn insert(&mut self, tree: &Tree, progress: Progress) -> bool {
+        let mut hasher = DefaultHasher::new();
+        (tree, progress).hash(&mut hasher);
+        self.0.insert(hasher.finish())
+    }
+}
 
 /// What is at a path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,8 +84,8 @@ enum Node {
 
 #[derive(Clone, Debug, Default)]
 struct Contents {
-    now: Vec<u8>,
-    durable: Vec<u8>,
+    now: Bytes,
+    durable: Bytes,
     /// The part that could not be synchronized, until the file is cut before it. Some systems drop such a part,
     /// but still show it and report success later.
     dropped: Option<Range<usize>>,
@@ -123,8 +141,8 @@ impl State {
         for (path, contents) in tree {
             let node = contents.as_ref().map_or(Node::Directory, |contents| {
                 state.files.push(Contents {
-                    now: contents.clone(),
-                    durable: contents.clone(),
+                    now: Arc::clone(contents),
+                    durable: Arc::clone(contents),
                     dropped: None,
                 });
                 Node::File(state.files.len() - 1)
@@ -219,14 +237,14 @@ impl State {
         let mut ending = BTreeSet::new();
         for (index, &(_, file)) in logs.iter().enumerate() {
             let contents = &self.files[file];
-            let added = contents.now.strip_prefix(&contents.durable[..]);
+            let added = contents.now.strip_prefix(contents.durable.as_slice());
             if !added.is_some_and(is_lone_end_mark) {
                 continue;
             }
             let copies = tempdir().unwrap();
             let has_writes = |&(_, file): &(&PathBuf, usize)| {
                 let path = copies.path().join(format!("{file}.wal"));
-                fs::write(&path, &self.files[file].now).unwrap();
+                fs::write(&path, self.files[file].now.as_slice()).unwrap();
                 nova_storage::Wal::has_frames_besides_marks(&path).unwrap()
             };
             if !logs[index + 1..].iter().any(has_writes) {
@@ -394,7 +412,7 @@ impl State {
                 if let Node::File(file) = node {
                     let contents = fs::read(directory.join(path)).unwrap();
                     assert!(
-                        contents == self.files[*file].now,
+                        contents == *self.files[*file].now,
                         "{} differs",
                         path.display()
                     );
@@ -443,24 +461,27 @@ fn same_file(path: &Path, contents: &[u8]) -> Option<File> {
 
 impl Contents {
     fn needs_space(&self) -> bool {
-        !self.durable.starts_with(&self.now)
+        !self.durable.starts_with(self.now.as_slice())
     }
 
     fn set(&mut self, now: Vec<u8>) {
         self.dropped = self.dropped.take().filter(|part| now.len() > part.start);
-        self.now = now;
+        // What is the same stays shared with the images before.
+        if *self.now != now {
+            self.now = Arc::new(now);
+        }
     }
 
     fn sync(&mut self) {
         self.durable.clone_from(&self.now);
         if let Some(part) = &self.dropped {
             let end = part.end.min(self.durable.len());
-            self.durable[part.start..end].fill(0);
+            Arc::make_mut(&mut self.durable)[part.start..end].fill(0);
         }
     }
 
     fn fail_to_sync(&mut self) {
-        let same = self.now.iter().zip(&self.durable);
+        let same = self.now.iter().zip(self.durable.iter());
         let first = same.take_while(|(now, durable)| now == durable).count();
         let start = self
             .dropped
@@ -470,23 +491,25 @@ impl Contents {
     }
 
     /// A log is only ever added to.
-    fn after(&self, unsynced: Unsynced, is_log: bool) -> Vec<u8> {
-        let added = self.now.strip_prefix(&self.durable[..]);
+    fn after(&self, unsynced: Unsynced, is_log: bool) -> Bytes {
+        let added = self.now.strip_prefix(self.durable.as_slice());
         // The mark that says the log before is durable follows a sync of that log that never failed, so a start finds
         // that log whole whether the mark is there, torn or gone, and keeps this one. Only its writes after the mark
         // would matter, and they make the mark durable too. So one fate stands for all, which keeps the images of a
         // switch to a new log from multiplying with every step of the checkpoint while the mark waits for a sync.
         if is_log && added.is_some_and(is_lone_previous_mark) {
-            return self.durable.clone();
+            return Arc::clone(&self.durable);
         }
         match (unsynced, added) {
-            (Unsynced::Pages(mix), _) => self.pages(mix),
-            (Unsynced::Kept, _) => self.now.clone(),
-            (Unsynced::Half, Some(added)) => [&self.durable, &added[..added.len() / 2]].concat(),
-            (Unsynced::Zeros, Some(added)) if !is_log => {
-                [&self.durable[..], &vec![0; added.len()]].concat()
+            (Unsynced::Pages(mix), _) => Arc::new(self.pages(mix)),
+            (Unsynced::Kept, _) => Arc::clone(&self.now),
+            (Unsynced::Half, Some(added)) => {
+                Arc::new([self.durable.as_slice(), &added[..added.len() / 2]].concat())
             }
-            _ => self.durable.clone(),
+            (Unsynced::Zeros, Some(added)) if !is_log => {
+                Arc::new([self.durable.as_slice(), &vec![0; added.len()]].concat())
+            }
+            _ => Arc::clone(&self.durable),
         }
     }
 }
@@ -617,13 +640,13 @@ fn a_log_that_lacks_only_its_end_has_one_fate_until_the_next_has_writes() {
     let state = |next: &[u8]| State {
         files: vec![
             Contents {
-                now: ended.clone(),
-                durable: durable.clone(),
+                now: Arc::new(ended.clone()),
+                durable: Arc::new(durable.clone()),
                 dropped: None,
             },
             Contents {
-                now: next.to_vec(),
-                durable: next.to_vec(),
+                now: Arc::new(next.to_vec()),
+                durable: Arc::new(next.to_vec()),
                 dropped: None,
             },
         ],
@@ -651,13 +674,13 @@ fn a_step_is_durable_once_its_log_and_the_one_before_are_whatever_the_order() {
     let state = State {
         files: vec![
             Contents {
-                now: vec![1; 100],
-                durable: vec![1; 60],
+                now: Arc::new(vec![1; 100]),
+                durable: Arc::new(vec![1; 60]),
                 dropped: None,
             },
             Contents {
-                now: vec![2; 50],
-                durable: vec![2; 10],
+                now: Arc::new(vec![2; 50]),
+                durable: Arc::new(vec![2; 10]),
                 dropped: None,
             },
         ],
@@ -831,7 +854,7 @@ struct Images {
     after_losing_power: Vec<Image>,
     /// The process was killed, so nothing is lost yet, but nothing more is durable either.
     after_a_crash: Vec<Image>,
-    seen: HashSet<(Tree, Progress)>,
+    seen: Known,
 }
 
 impl Disk {
@@ -976,7 +999,7 @@ impl Disk {
         let copies = tempdir().unwrap();
         let copy = |file: usize| {
             let path = copies.path().join(format!("{file}.wal"));
-            fs::write(&path, &state.files[file].now).unwrap();
+            fs::write(&path, state.files[file].now.as_slice()).unwrap();
             path
         };
         // What is left of log 0 once its points are in segments is a marker without writes.
@@ -1129,7 +1152,7 @@ impl Inner {
         };
         let progress = self.progress;
         for tree in self.state.after_losing_power() {
-            if images.seen.insert((tree.clone(), progress)) {
+            if images.seen.insert(&tree, progress) {
                 let context = format!("losing power before {event}");
                 images.after_losing_power.push(Image {
                     state: State::of(&tree),
@@ -1623,40 +1646,70 @@ impl Test {
         })
     }
 
-    /// Recovers all images. Returns the problems with how often each occurred, and further images.
-    fn recover_all(
+    /// Recovers all images. Returns the problems with how often each occurred.
+    fn recover_all(&self, images: &[Image]) -> BTreeMap<String, usize> {
+        self.recover_with(images, None)
+    }
+
+    /// Recovers all images, and also what losing power during each recovery leaves. That is recovered at once, and not
+    /// collected first, since a long run has so many of these images that they would take tens of gigabytes.
+    fn recover_with(
         &self,
         images: &[Image],
-        collect: bool,
-    ) -> (BTreeMap<String, usize>, Vec<Image>) {
+        further: Option<&Mutex<Further>>,
+    ) -> BTreeMap<String, usize> {
         let next = AtomicUsize::new(0);
-        let results = Mutex::new((BTreeMap::new(), Vec::new(), HashSet::new()));
+        let problems = Mutex::new(BTreeMap::new());
+        let note = |problem: Option<String>| {
+            if let Some(problem) = problem {
+                *problems.lock().unwrap().entry(problem).or_default() += 1;
+            }
+        };
         thread::scope(|scope| {
             // Most of the time, each waits for the background thread of its database.
             for _ in 0..8 {
                 scope.spawn(|| {
                     let mut directory = None;
                     while let Some(image) = images.get(next.fetch_add(1, SeqCst)) {
-                        let (problem, found, left) = self.recover(image, collect, directory);
+                        let (problem, found, left) =
+                            self.recover(image, further.is_some(), directory);
                         directory = left;
-                        let mut results = results.lock().unwrap();
-                        let (problems, images, seen) = &mut *results;
-                        if let Some(problem) = problem {
-                            *problems.entry(problem).or_default() += 1;
-                        }
+                        note(problem);
+                        let Some(further) = further else { continue };
                         for image in found.after_losing_power {
-                            // Nothing is lost a second time, so this says everything about it.
-                            let tree = image.state.tree(&HashSet::new(), &Fates::new());
-                            if seen.insert((tree, image.progress)) {
-                                images.push(image);
+                            if further.lock().unwrap().is_wanted(&image) {
+                                let (problem, _, left) = self.recover(&image, false, directory);
+                                directory = left;
+                                note(problem);
                             }
                         }
                     }
                 });
             }
         });
-        let (problems, images, _) = results.into_inner().unwrap();
-        (problems, images)
+        problems.into_inner().unwrap()
+    }
+}
+
+/// The images that losing power during a recovery left.
+#[derive(Default)]
+struct Further {
+    known: Known,
+    kinds: HashSet<Progress>,
+    /// How many different ones there were, also of those that weren't wanted.
+    count: usize,
+}
+
+impl Further {
+    /// Returns whether to recover an image: every new one in a long run, and otherwise the first of each kind.
+    fn is_wanted(&mut self, image: &Image) -> bool {
+        // Nothing is lost a second time, so this says everything about it.
+        let tree = image.state.tree(&HashSet::new(), &Fates::new());
+        if !self.known.insert(&tree, image.progress) {
+            return false;
+        }
+        self.count += 1;
+        keeps(&mut self.kinds, image.progress)
     }
 }
 
@@ -1715,20 +1768,15 @@ fn nothing_confirmed_is_lost_with_the_power() {
 
     let images = disk.lock().images.take().unwrap();
     assert!(images.after_losing_power.len() > 100);
-    let (mut problems, mut again) =
-        test.recover_all(&of_each_kind(images.after_losing_power), true);
+    let further = Mutex::default();
+    let again = Some(&further);
+    let mut problems = test.recover_with(&of_each_kind(images.after_losing_power), again);
     // A process that is killed leaves things that can be seen but are not durable. Then the power is lost
     // while the next one recovers the database, or after that.
-    let (after_a_crash, more) = test.recover_all(&of_each_kind(images.after_a_crash), true);
-    problems.extend(after_a_crash);
-    again.extend(more);
-    assert!(
-        again.len() > if is_long() { 300 } else { 20 },
-        "{}",
-        again.len()
-    );
-    let (while_recovering, _) = test.recover_all(&of_each_kind(again), false);
-    problems.extend(while_recovering);
+    problems.extend(test.recover_with(&of_each_kind(images.after_a_crash), again));
+    let count = further.into_inner().unwrap().count;
+    println!("{count} images after losing power while recovering");
+    assert!(count > if is_long() { 300 } else { 20 }, "{count}");
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -1803,7 +1851,7 @@ fn fill_up(
 #[test]
 fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
     let test = Test::new(few_steps());
-    let (mut images, mut seen) = (Vec::new(), HashSet::new());
+    let (mut images, mut seen) = (Vec::new(), Known::default());
     let mut counts = [0; 3];
     // A disk that is full after any number of synchronizations, or after every fifth.
     let every = if is_long() { 1 } else { 5 };
@@ -1816,7 +1864,7 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
             };
             images.extend(found.into_iter().filter(|image| {
                 let tree = image.state.tree(&HashSet::new(), &Fates::new());
-                seen.insert((tree, image.progress))
+                seen.insert(&tree, image.progress)
             }));
         }
     }
@@ -1833,7 +1881,7 @@ fn nothing_confirmed_is_lost_with_the_power_after_the_disk_was_full() {
         "{}",
         images.len()
     );
-    let (problems, _) = test.recover_all(&of_each_kind(images), false);
+    let problems = test.recover_all(&of_each_kind(images));
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
@@ -1986,7 +2034,7 @@ fn nothing_kept_is_lost_with_the_power_when_a_lost_file_is_given_up() {
                 directories.push(path.clone());
                 None
             } else {
-                Some(fs::read(entry.path()).unwrap())
+                Some(Arc::new(fs::read(entry.path()).unwrap()))
             };
             tree.insert(Path::new(DATABASE).join(path), contents);
         }
@@ -2153,7 +2201,7 @@ fn room_is_made_with_the_power(
         return all_runs(&new_test);
     };
     let test = new_test();
-    let (mut images, mut seen) = (Vec::new(), HashSet::new());
+    let (mut images, mut seen) = (Vec::new(), Known::default());
     let mut freed = 0;
     for synced in (part..).step_by(parts) {
         let Some(found) = fill_up_until_freed(&test, synced, &mut freed) else {
@@ -2163,7 +2211,7 @@ fn room_is_made_with_the_power(
         };
         images.extend(found.into_iter().filter(|image| {
             let tree = image.state.tree(&HashSet::new(), &Fates::new());
-            seen.insert((tree, image.progress))
+            seen.insert(&tree, image.progress)
         }));
     }
     let given_up = test.given_up.load(SeqCst);
@@ -2173,7 +2221,7 @@ fn room_is_made_with_the_power(
          old log at once",
         images.len()
     );
-    let (problems, _) = test.recover_all(&images, false);
+    let problems = test.recover_all(&images);
     assert!(problems.is_empty(), "{problems:#?}");
     Runs { freed, given_up }
 }
@@ -2292,7 +2340,7 @@ fn lose_pages(durability: Durability) -> BTreeMap<String, usize> {
     drop(watch);
     let images = disk.lock().images.take().unwrap();
     let removed = test.removed_newer_logs.load(SeqCst);
-    let (problems, _) = test.recover_all(&images.after_losing_power, false);
+    let problems = test.recover_all(&images.after_losing_power);
     let removed = test.removed_newer_logs.load(SeqCst) - removed;
     println!(
         "{durability}: {} images, {} problems, newer logs removed {removed} times",
@@ -2322,8 +2370,8 @@ fn nothing_synchronized_is_lost_whatever_pages_the_disk_kept_in_fast_mode() {
 #[test]
 fn pages_are_kept_or_lost_as_a_whole() {
     let contents = Contents {
-        now: vec![1; 3 * PAGE + 10],
-        durable: vec![1; PAGE + 5],
+        now: Arc::new(vec![1; 3 * PAGE + 10]),
+        durable: Arc::new(vec![1; PAGE + 5]),
         dropped: None,
     };
     let mut seen = HashSet::new();

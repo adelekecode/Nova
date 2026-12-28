@@ -96,7 +96,9 @@ mod tests {
     use nova_types::{Point, SeriesKey};
 
     use super::{Change, read_changes};
-    use crate::{LogPosition, Wal, WalFrame, WalRecord};
+    use crate::{
+        Intact, LogEnd, LogPosition, UnclearStart, Wal, WalFrame, WalRecord, read_for_start,
+    };
 
     fn position() -> LogPosition {
         LogPosition {
@@ -263,6 +265,27 @@ mod tests {
         // Only the points come back at a start: the engine carried the command out already.
         let replayed = Wal::replay(&path).unwrap();
         assert_eq!(replayed.len(), 1);
+        // But reading the log for a start says what else is in it, in the same order, and where each frame begins.
+        let mut found = Vec::new();
+        read_for_start(&path, LogEnd::Open, UnclearStart::Refuse, |intact| {
+            found.push(match intact {
+                Intact::Position(at) => format!("{:?}", Change::Position(at)),
+                Intact::Write(write) => format!("{} points", write.records.len()),
+                Intact::Command { offset, command } => {
+                    let frame = WalFrame::with_command(&command).unwrap();
+                    let mut there = Vec::new();
+                    read_changes(&path, offset, u64::MAX, |_, change| {
+                        there.push(format!("{change:?}"));
+                        true
+                    })
+                    .unwrap();
+                    assert_eq!(there, [format!("{:?}", Change::Write(frame.payload()))]);
+                    there.remove(0)
+                }
+            });
+        })
+        .unwrap();
+        assert_eq!(found, [&changes[0], "1 points", &changes[2]]);
 
         // Those that belong together are found together.
         let more = [

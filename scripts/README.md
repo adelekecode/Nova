@@ -123,6 +123,16 @@ failover](../docs/COMMANDS.md#automatic-failover), and cuts and restores the lin
 if two servers confirm writes at the same time, or if a confirmed write disappears. It needs Linux and root, and runs each
 week. `--trial` tries the script on any system, and cuts nothing.
 
+`python3 scripts/failover_soak.py target/release/nova-server --minutes 10` runs the same three voters on this machine,
+without root, and kills and pauses them one fault after another while clients write: most often it pauses the primary
+with SIGSTOP for longer than its lease. Besides the checks of `partition.py`, a takeover has to come within 7 seconds,
+a server that was replaced has to follow the new primary by itself, and the term may rise only as far as the fault
+explains. A metric with a retention, a rollup and deletions, as in the long pair of `upgrade_soak.py`, has to have the
+right values on every server with data at the end. The table shows how long each takeover took, and the warnings in the
+logs. `--expiry-delays 1000,8000` gives the servers different expiry delays, so that a replica removes expired points
+before its primary does; the run says how often a deletion then cut periods whose points were gone in part. `--break`
+breaks one check on purpose, and the run must then fail.
+
 `scripts/peak_use.sh DIRECTORY COMMAND` runs a command and then prints the most that was used on the file system of a
 directory meanwhile. CI uses it to show how much of a disk in memory the tests of lost power need.
 
@@ -215,9 +225,13 @@ Each pair is checked in full, and deleted if everything was right: every confirm
 after a kill during `REPLICA PROMOTE` may one be named in `replaced/` instead; both servers hold the same points and
 nothing that wasn't sent; a query of the rollup by its name has the sum and count of each period, also on a replica that has just started
 again, and on an upgraded replica while its primary is still the earlier build; points of a metric with a retention of
-minutes are gone once they are older, and there while they are younger. No write may wait longer than `--max-wait`
-seconds for a confirmation, or be refused for an unexpected reason; the table counts refusals by reason. A failed pair
-keeps its directories and logs. A pair during which the machine slept, as a laptop does, is dropped and shown as
+minutes are gone once they are older, and there while they are younger. In the long pair, short ranges of that metric
+about as old as its retention are deleted now and then, and its own rollup has to have the sum and count of each period
+of its two series, less what a deletion took, also once the points have expired; a deletion refused with
+`ROLLUP_FROZEN` changes nothing. No write may wait longer than `--max-wait` seconds for a confirmation, or be refused for
+an unexpected reason; the table counts refusals by reason. A failed pair keeps its directories and logs; one that passed
+keeps the last lines of each server's log in `logs/`, and the table counts the warnings and errors in them, and how often
+a replica restarted itself with a new copy, by the warning before it. A pair during which the machine slept, as a laptop does, is dropped and shown as
 slept, since the script sees the wall clock go further than the steady clock. `--break` breaks one check on purpose, and the run must then fail. `--trial NOVA_SERVER`
 uses one build for both, to try the script.
 

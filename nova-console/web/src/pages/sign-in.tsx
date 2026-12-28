@@ -34,7 +34,7 @@ export function SignIn() {
             {parameters.has("deleted") && (
               <div role="status" className="rounded-md bg-sunken px-4 py-3.5 text-sm">
                 <p className="font-semibold">Your account was deleted</p>
-                <p className="mt-1 text-muted">Its databases, keys and subscription are gone, and Nova can no longer read your GitHub account. Thank you for trying Nova.</p>
+                <p className="mt-1 text-muted">Its databases, keys and subscription are gone, and Nova can no longer read your GitHub account. Encrypted backups, if there are any, are deleted after about 8 days. Thank you for trying Nova.</p>
               </div>
             )}
             {problem && <Problem>{problem}</Problem>}

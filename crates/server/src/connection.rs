@@ -1519,7 +1519,17 @@ impl<'a, R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<'a, R, W> {
             }
         }
         if command == Connection::Reset {
-            self.forget_login(time::Instant::now());
+            // A client that hasn't logged in keeps the time that it has, which a reset doesn't make longer.
+            let start = self
+                .guest
+                .as_ref()
+                .map_or_else(time::Instant::now, |guest| {
+                    guest
+                        .until
+                        .checked_sub(LOGIN_TIMEOUT)
+                        .unwrap_or(guest.until)
+                });
+            self.forget_login(start);
         }
         let Some(Protocol::Resp(version)) = &mut self.protocol else {
             return Ok(true);
@@ -2433,11 +2443,11 @@ mod tests {
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let (go_on, blocked) = std::sync::mpsc::channel();
         let mut monitor = Monitor::default();
-        monitor.audit = Arc::new(Audit::with_writer(move |line| {
-            if line.is_some() {
+        monitor.audit = Arc::new(Audit::with_writer(move |lines| {
+            if !lines.is_empty() {
                 let _ = blocked.recv();
             }
-            Ok(())
+            admin::Added::all(lines)
         }));
         let monitor = Arc::new(monitor);
         let limits = ServerLimits::default();

@@ -195,7 +195,8 @@ Nova has not had a release yet.
   it: in charts, on dashboards, as a table, and live while points arrive. It imports CSV and Excel files, works with
   Grafana, and has an assistant that writes queries from plain words. An answer can have 64 MiB of text, and all
   answers together have a limit for their memory, `ANSWERS_MEMORY_BYTES`. A question to the assistant that failed
-  without being too much doesn't count for the person who asked.
+  without being too much doesn't count for the person who asked. The history of alerts goes back 30 days, and to
+  16 MiB for each database, or 128 with Pro.
   [How to run and host it](nova-console/README.md)
 - The programs and the container image come with the licenses of everything in them, in `THIRD-PARTY-LICENSES.txt`.
 - Errors say what to do instead: how the command is written, which number is wrong, or which setting was probably meant.
@@ -355,10 +356,41 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A start reads each log only once.** It looked for the last command in a second pass over the last log, and with
+  replication, it counted changes in a third one. Now it notes both while it reads the points. Only a log that was damaged,
+  or that ends with an interrupted write, is read again.
+- **A query counts the series it finds before it lists them.** The list of the series that a query selects, what the
+  index finds for it, and the entries of what it reads count toward `max_query_memory_bytes` before they are made. So a
+  query over more series than its memory allows is refused with `MEMORY_LIMIT` before it takes that memory, and a refused
+  query shows that it holds nothing. `max_query_series` stays as it was. [Queries at once](docs/OPERATIONS.md#queries-at-once)
+- **The notes of a backup and of a copy for a replica name every block that it lacks.** A block that the disk
+  never read while it was copied is noted there, as are those noted before. So a restore says which times are
+  missing, and a replica that has these points keeps them. The database notes the block too, as a query does, and
+  `/status` shows it. A segment with many such blocks takes one line in the log, with their number and the first.
+- **`nova repair` reads a block that the disk can't read again before it counts it as lost**, after pauses of up to
+  ten seconds, and says so while it waits. A repair leaves out only what the disk never read. After three segments
+  with such a block, blocks of the others are read again only once, without a pause.
+- **A backup or a copy of a dying disk waits for seconds, not minutes.** Once three segments had a part that the disk
+  never read, parts of the others are read again only once, without a pause, and the log says so once.
+- **A block that the disk can't read is read again after a pause that starts at a second and doubles up to an
+  hour**, instead of once a day. Once the disk reads it again, its points are back in answers by themselves. Notes of
+  blocks whose bytes are damaged are still read again once a day.
+- **A merge reads a block again, and sets apart only the segment whose block the disk can't read.** The other
+  segments are merged as before. The segment that was set apart answers queries without that block, and is let back
+  into merges after a pause that starts at a second and doubles up to an hour, so it is merged without a restart once
+  the disk reads it again. `merge_failure` in `/status` names it after a merge fails on it.
+- **A backup and a copy for a replica read a block again before they leave it out.** When the disk can't read part of
+  a segment, the copy reads it again at once, after a second and after ten more, and leaves out only what never reads.
+  It still counts that block in the backup's `damaged_blocks`, and the replica sees it as damaged. After one part that
+  never read, others in the same segment are read again only once, so a disk with many bad sectors doesn't hold a copy
+  up for minutes.
 - **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to
   commands that need the right `admin`, and `/status`, still have paths. [Error codes](docs/COMMANDS.md#formats-and-limits)
+- **Administrative commands of many clients don't wait in line for `audit_file`.** Lines that arrive while the disk
+  synchronizes others are written together, with one synchronization instead of one each. As before, a line is on the
+  disk before its client has the answer, and the lines keep their order. [Who did what](docs/OPERATIONS.md#who-did-what)
 - **Writes go on while a new log begins.** Nova begins a new log when the old one is full, and also for some commands.
   Before, all writes waited until the old log was on the disk. Now the new log takes them meanwhile, so with `fast` they
   don't wait for that. With `always` and `group`, a write is still confirmed only once both logs are durable up to it.
@@ -387,6 +419,13 @@ Nova has not had a release yet.
 - **Requests over HTTP take less memory while memory is short on the machine**: half at level 1, and a quarter from level 2
   on, as answers do. More of them wait for room then, and get the status 503 with `MEMORY_LIMIT` after
   `query_timeout_ms`, so Prometheus sends them again. [Memory for requests](docs/HTTP.md#memory-for-requests)
+- **Addresses of one network share a limit for wrong passwords.** Those with the same first 24 bits, or 48 bits of IPv6,
+  can try 100 together, and then ten per second, besides the limit of each address. An address from which a user logged
+  in during the last day isn't held up by that, and private addresses have no such limit together.
+  [Passwords](docs/OPERATIONS.md#passwords)
+- **What Nova makes of a request over HTTP counts as memory from the start**: the parameters of a form as well as their
+  text, and the points of a write by how many its text can have. A body gets back the time in which it waited for memory.
+- **`audit_file` has to be a file with one name.** Nova doesn't write to one that a hard link gives a second name.
 - **With `failover = "on"`, an old primary follows the new one by itself.** Once the voters name the new primary, it
   does what `REPLICA OF` does: with nothing of its own, it goes on where it was; otherwise it writes its own changes to
   a file in `replaced/` and gets a full copy, which is usual after a crash or a cut network, and needs room for a second
@@ -452,7 +491,7 @@ Nova has not had a release yet.
   answer that lacks points is still counted and refused where `incomplete_answers` says so.
 - **Answers in the protocol of Redis are written faster.** Whole numbers and values are written without Rust's general
   formatting, which took a tenth of the processor time of `TS.RANGE`. They are written exactly as before.
-- **`TS.GET`, `TS.RANGE` and `TS.REVRANGE` take less than half the processor time they did.** A read of one series
+- **`TS.GET` and `TS.RANGE` take less than half the processor time they did.** A read of one series
   is done on the thread of its connection, without handing it to another thread and back. It keeps its turn among
   queries and all of their limits. One that would scan more than 100,000 points starts again on a thread of its own, so
   that it doesn't hold up other connections.
@@ -506,6 +545,29 @@ Nova has not had a release yet.
 
 ### Fixed
 
+- **`REPLICA PROMOTE ALONE` that fails leaves failover on.** If `FAILOVER_OFF` couldn't be written, for example on a
+  full disk, the command failed and failover stayed on, but the file could be left behind, and failover was off after
+  the next restart. Now the file is removed again when writing it fails. If that removal can't be made durable either,
+  the error says that failover may be off after a restart that follows a loss of power.
+
+- **A replica that can't store its new role doesn't stand for primary.** It first writes a small file next to
+  `REPLICATION` and makes it durable: when its voter starts, while it hears no primary, and before `REPLICA PROMOTE`
+  asks the primary to hand over. While that fails, as on a full disk, it doesn't stand, `REPLICA PROMOTE` fails and
+  the primary stays the primary, and `REPLICA` shows `failover_failing=true` with the reason. Once there is room, it
+  stands again within a second. If the voters elect it and it still can't take over, it waits half a second before it
+  stands again, and twice as long after each such failure, up to 4 seconds.
+
+- **A new `audit_file` is on the disk before its first line is confirmed.** The name of a new file was synchronized
+  after its first line, so a loss of power could take the line with it although the client had its answer. And if
+  synchronizing the name failed, the file stayed, and the next line was confirmed in it without trying again. Now the
+  name is synchronized first, and a new file whose name can't be is removed, so the next line creates it again.
+
+- **A merge counts each series once in the memory Nova shows.** A merge counted 384 bytes for each series in each of the
+  segments it merged, so a series in six of them counted six times, and `nova_memory_bytes` showed about a gigabyte too
+  much while a large merge ran. What a merge holds is the index of the segment it writes, with one entry for each
+  series. It now counts as many as its largest segment has, and more as it writes them. When memory is shortest, points
+  move to disk at once only if writing them fits, and that now goes by the right number too.
+  [Capacity](docs/guides/capacity.md)
 - **Many queries at once can't use up Nova's open files.** Each query opens up to 17 files, but only connections had
   handles set aside for them. With many connections and a low limit for open files, queries failed with `Too many open
   files`, and Nova couldn't move points to disk until some ended. Nova now sets aside enough for `max_concurrent_queries`.
@@ -514,7 +576,16 @@ Nova has not had a release yet.
 - **A rollup keeps the values of a period that a deletion cut.** Such a period is calculated again from the points that
   are left, which stay until then even if they have expired. If expired points of other series were removed first, the
   rollup took the period for final and calculated nothing, so its values were missing. Now each period that a deletion
-  cut is calculated again, and queries by the name of the rollup have it in the meantime.
+  cut is calculated again, and queries by the name of the rollup have it in the meantime. A replica keeps these points as
+  well, and answers the same way. Only if its disk is almost full and nothing else makes room does it let them go, and then
+  it takes the value from its primary instead of calculating it from the points that are left.
+- **Rollups go on at once after the clock was set back.** If the clock was ahead for a while, the next round of a rollup
+  could take as long as its period to come. Now rounds follow the corrected clock, and points that expire meanwhile stay
+  until the rollup has them.
+- **A replica carries out every deletion that its primary accepted.** Each server removes expired points at its own pace.
+  If the replica had already removed some that a deletion near the retention limit cut a rollup's period from, it refused
+  the deletion and got a new copy of the whole database. Now it carries it out and takes the new value of the period from
+  its primary. In a planned promotion, the primary first calculates such values, for at most 2 seconds.
 - **A start goes on when it can't make its last log durable on a full disk.** A start makes the last log durable,
   and cuts the end of one that was torn, before it goes on. On a disk that was full at that moment, the start was
   refused, and someone had to start the server again. Now it starts and answers queries, and writes are refused until

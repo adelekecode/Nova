@@ -52,6 +52,10 @@ impl<S: Source> Source for Within<'_, S> {
         self.inner.find_series(selection, limit)
     }
 
+    fn most_series(&self, selection: &Selection, limit: usize) -> usize {
+        self.inner.most_series(selection, limit)
+    }
+
     fn visible_range(&self, series: &Self::Series, range: TimeRange) -> TimeRange {
         self.inner.visible_range(series, range)
     }

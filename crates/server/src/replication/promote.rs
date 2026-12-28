@@ -29,6 +29,8 @@ use crate::{
 
 /// How long a replica waits for the last changes of its primary before it gives up a planned promotion.
 pub const TAKE_OVER_TIME: Duration = Duration::from_secs(30);
+/// How long a primary takes at most before a handover to calculate values again that deletions removed.
+const DELETED_VALUES_TIME: Duration = Duration::from_secs(2);
 
 /// The commands of replication that clients can send.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -276,6 +278,26 @@ impl Hub {
                     format!(
                         "the voters wouldn't elect this replica: {reason}. REPLICA PROMOTE FORCE makes it stand all \
                          the same, once the primary's lease is over"
+                    ),
+                ));
+            }
+        }
+        if !force {
+            // The primary would hand over, and this replica couldn't take over: the primary stays the primary.
+            let hub = Arc::clone(self);
+            let tried = tokio::task::spawn_blocking(move || hub.try_storage())
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|tried| tried)
+                .map_err(|error| format!("{error:#}"));
+            if let Some(voting) = self.voting.as_ref() {
+                voting.note_trial(tried.as_ref().err().cloned());
+            }
+            if let Err(error) = tried {
+                return Err(Refusal::new(
+                    "PROMOTE_FAILED",
+                    format!(
+                        "this replica can't store what taking over needs, so the primary stays the primary: {error}"
                     ),
                 ));
             }
@@ -666,6 +688,14 @@ impl Hub {
     ///
     /// Fails when the state of replication or the log can't be stored.
     pub fn begin_handover_to(&self, to: Option<Taker>) -> anyhow::Result<Option<Position>> {
+        let is_primary = self.lock_state().role == Role::Primary;
+        // Writes go on meanwhile.
+        if to.is_some() && is_primary && !self.engine.finish_deleted_values(DELETED_VALUES_TIME) {
+            warn!(
+                "values of rollups that a deletion removed aren't calculated again yet; the replica that takes over \
+                 calculates them if it still has their points"
+            );
+        }
         let mut state = self.lock_state();
         if state.role != Role::Primary {
             return Ok(None);

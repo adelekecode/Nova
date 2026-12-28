@@ -33,7 +33,7 @@ which Nova is needed.
 | `DELETIONS` | 1; 2 with deleted values of rollups | With the next change |
 | `DESCRIPTIONS`, `GAPS` | 1 each | With the next change |
 | `BACKUP`, the list of a backup | 1 | Never: a backup isn't changed |
-| Log | Plain logs of earlier builds, which are only read, and salted ones. Kinds of records, the latest the long batch for long names | It is replaced every million points |
+| Log | Plain logs of earlier builds, which are only read, and salted ones. Kinds of records, the latest the long batch for long names | It is replaced 10 seconds after its first point by default, or after a million points |
 
 Every file has its version in the first 12 bytes with a checksum of its own, so "too new" and "damaged" are different
 from each other. The server doesn't start in both cases, and names the file.

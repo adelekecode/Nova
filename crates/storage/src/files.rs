@@ -210,7 +210,7 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
     }
     let open = |path: &Path| {
         File::open(path)
-            .map(io::BufReader::new)
+            .map(|file| io::BufReader::new(Reads(file)))
             .map_err(|error| StorageError::io(path, error))
     };
     let (mut first, mut second) = (open(one)?, open(other)?);
@@ -234,9 +234,10 @@ fn is_same_file(one: &Path, other: &Path) -> Result<bool, StorageError> {
 /// Durably copies a file. The copy has its name only once it is complete.
 pub(crate) fn copy(from: &Path, to: &Path) -> Result<(), StorageError> {
     // Opened first, so that nothing is created if this fails.
-    let mut input = File::open(from).map_err(|error| StorageError::io(from, error))?;
+    let input = File::open(from).map_err(|error| StorageError::io(from, error))?;
     let mut output = UnpublishedFile::create(to.to_owned())?;
-    io::copy(&mut input, &mut output.output).map_err(|error| StorageError::io(from, error))?;
+    io::copy(&mut Reads(input), &mut output.output)
+        .map_err(|error| StorageError::io(from, error))?;
     output.publish()
 }
 
@@ -426,7 +427,7 @@ fn read_whole_after(
     prepare(&file);
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     io::Read::read_to_end(
-        &mut io::Read::take(file, max_bytes.saturating_add(1)),
+        &mut io::Read::take(Reads(file), max_bytes.saturating_add(1)),
         &mut bytes,
     )?;
     if bytes.len() as u64 > max_bytes {
@@ -459,7 +460,22 @@ fn as_damage(path: &Path, error: io::Error) -> StorageError {
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
 #[cfg(unix)]
 pub fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    crate::read_faults::check(file, offset, buffer.len())?;
     on_disk(|| std::os::unix::fs::FileExt::read_exact_at(file, buffer, offset))
+}
+
+/// A file that is read from where it is, whose reads tests can make fail, see `read_faults`. In a normal build it is
+/// just the file.
+pub(crate) struct Reads<F>(pub F);
+
+impl<F: std::borrow::Borrow<File>> io::Read for Reads<F> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let file = self.0.borrow();
+        #[cfg(all(unix, any(test, feature = "test-hooks")))]
+        crate::read_faults::check_here(file, buffer.len())?;
+        io::Read::read(&mut &*file, buffer)
+    }
 }
 
 /// Fills a buffer from a position in a file. Concurrent reads of one file do not interfere.
@@ -539,7 +555,8 @@ mod tests {
     #[cfg(unix)]
     mod parts {
         use std::{
-            fs, io,
+            fs::{self, File},
+            io,
             os::unix::fs::MetadataExt,
             path::Path,
             sync::{
@@ -557,21 +574,27 @@ mod tests {
             watch::{OperationWatch, watch_thread},
         };
 
+        /// The length of the file that is synchronized, if it is the one with this number.
+        fn this_file(synced: Synced<'_>, number: u64) -> Option<u64> {
+            let file = match synced {
+                Synced::File(file) => file.metadata().ok(),
+                Synced::Directory(_) => None,
+            };
+            file.filter(|file| file.ino() == number)
+                .map(|file| file.len())
+        }
+
         /// Notes how long a file is whenever it is synchronized, and lets the one with number `failing` fail.
         fn sizes(path: &Path, failing: usize) -> (Arc<Mutex<Vec<usize>>>, Watch) {
             let number = fs::metadata(path).unwrap().ino();
             let sizes = Arc::new(Mutex::new(Vec::new()));
             let noted = Arc::clone(&sizes);
+            // Other tests synchronize files at any time, so theirs take no line of their own, which only some runs would
+            // reach.
             let watch = watch(move |synced| {
-                let Synced::File(file) = synced else {
-                    return None;
-                };
-                let file = file.metadata().unwrap();
-                if file.ino() != number {
-                    return None;
-                }
+                let len = this_file(synced, number)?;
                 let mut noted = noted.lock().unwrap();
-                noted.push(usize::try_from(file.len()).unwrap());
+                noted.push(usize::try_from(len).unwrap());
                 Some(if noted.len() == failing {
                     Err(io::Error::other("the disk failed"))
                 } else {
@@ -653,6 +676,10 @@ mod tests {
             file.write(&vec![1; PART_BYTES - 1]).unwrap();
             file.publish().unwrap();
             assert_eq!(*sizes.lock().unwrap(), [PART_BYTES - 1]);
+            // What only some runs see, as other tests synchronize at the same time, is seen here every time.
+            assert_eq!(this_file(Synced::Directory(directory.path()), 0), None);
+            let other = File::open(directory.path().join("1.seg")).unwrap();
+            assert_eq!(this_file(Synced::File(&other), u64::MAX), None);
         }
 
         /// Counts the operations that began and those that ended.
@@ -688,14 +715,10 @@ mod tests {
                 let noted = Arc::clone(&synced);
                 let now = Arc::clone(&counted);
                 let _watch = watch(move |synced| {
-                    if let Synced::File(file) = synced
-                        && file.metadata().unwrap().ino() == number
-                    {
-                        let counts = (now.begun.load(SeqCst), now.ended.load(SeqCst));
-                        noted.lock().unwrap().push(counts);
-                        return Some(Ok(()));
-                    }
-                    None
+                    this_file(synced, number)?;
+                    let counts = (now.begun.load(SeqCst), now.ended.load(SeqCst));
+                    noted.lock().unwrap().push(counts);
+                    Some(Ok(()))
                 });
                 watch_thread(counted);
                 file.write(&vec![1; PARTS * PART_BYTES]).unwrap();

@@ -25,7 +25,7 @@ smaller machine, see [running a server](../OPERATIONS.md#when-memory-gets-short)
 | --- | --- |
 | Each series, with its name and labels | About 600 bytes with 3 short labels, and about 1,350 with 8 labels such as Kubernetes adds |
 | Points that aren't on disk yet | At most 32 bytes each. A segment moves to disk after 1,000,000 points, 64 MiB, or 10 seconds, so this is at most about 32 MiB while the disk keeps up |
-| Writing a segment, or merging segments | About 400 bytes for each series in it, while it runs |
+| Writing a segment, or merging segments | About 400 bytes for each series in it, while it runs. A merge counts each series once, however many of its segments have it. A segment can be written while a merge runs, so with every series in both, up to 800 bytes for each series |
 | The index of each segment on disk | About 110 bytes for each series in it, while the segment has fewer than 4,096 points of the series, as most do, and 80 more for each further 4,096. Merging makes one segment of several, so the sum falls |
 | Queries | Up to `max_query_memory_bytes`, 256 MiB, for each query that runs at once. Only while they run, and not counted in `max_memory_bytes` |
 
@@ -161,9 +161,10 @@ while a merge wrote. On a disk as slow as the first, use `fast`, and leave room 
 
 - Series: raise `max_series`, which is 1,000,000, and `max_series_per_metric` and `max_values_per_label`, which are
   100,000, if one metric or one label has more.
-- Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more. 2.7 times the
-  series is 3.6 GB, so set `max_memory_bytes` to 4 GiB. With the default of 2 GiB, Nova would refuse new series after
-  about 600,000. Twice 4 GiB is 8 GiB of memory **(to be measured)**.
+- Memory: 1,000,000 × 1,350 bytes is 1.35 GB for the series, and a merge of all of them takes 400 MB more, 800 MB
+  while a segment of all of them is written during it. 2.7 times the series is 3.6 GB, so set `max_memory_bytes` to 4
+  GiB. With the default of 2 GiB, Nova would refuse new series after about 600,000. Twice 4 GiB is 8 GiB of memory
+  **(to be measured)**.
 - Disk: 66,667 points per second × 16 days × 2 to 4 bytes is 184 to 369 GB, so a disk of at least 400 GB.
 - Processors: at 66,667 points per second with 500,000 and 1,000,000 series, measured were 0.69 to 0.72 of one core
   for writing: 0.15 to 0.24 for taking the points, and 0.48 to 0.55 for moving them to disk. Plan one core, plus

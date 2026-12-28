@@ -77,7 +77,7 @@ test("everything that somebody does is listed, the newest first", async () => {
   await succeed("PUT", `${at}/alerts/${alert}`, { ...rule, name: "Much too hot" });
   await succeed("DELETE", `${at}/alerts/${alert}`);
   // A file arrives in several requests.
-  const points = (first, count) => ({ series: [{ metric: "temperature", labels: {} }], points: Array.from({ length: count }, (_, i) => [0, Date.now() - (first + i) * 1000, 4.25]) });
+  const points = (first, count) => ({ series: [{ metric: "temperature", labels: {} }], points: Array.from({ length: count }, (_, i) => [0, Date.now() - (first + i) * 1000, 71.25]) });
   await succeed("POST", `${at}/points`, points(0, 30));
   await succeed("POST", `${at}/points`, points(30, 12));
   await succeed("POST", `${at}/stop`);
@@ -93,7 +93,9 @@ test("everything that somebody does is listed, the newest first", async () => {
   assert.ok(entries.every(({ by, at }) => by === user.login && Math.abs(Date.now() - at) < 60_000));
 
   const stored = sql("SELECT string_agg(activity::text, ' ') FROM activity");
-  assert.ok(!stored.includes(key) && !stored.includes(key.slice(0, 11)) && !stored.includes("127.0.0.1") && !stored.includes("4.25"));
+  // The value of the points can't be part of a time, as no second is the 71st, nor of an id, which has no dot.
+  const secrets = { "the key": key, "the start of the key": key.slice(0, 11), "an address": "127.0.0.1", "the value of a point": "71.25" };
+  for (const [what, secret] of Object.entries(secrets)) assert.ok(!stored.includes(secret), `${what} is stored: ${stored}`);
 });
 
 test("nobody sees what others do", async () => {

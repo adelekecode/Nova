@@ -55,7 +55,7 @@ differs in three places:
 
 | Command | What it shows |
 | --- | --- |
-| `EXPLAIN DELETE …`, with everything that `DELETE` accepts | What the deletion would hide at once, and remove from files within a day |
+| `EXPLAIN DELETE …`, with everything that `DELETE` accepts | What the deletion would hide at once, and [remove from files](../OPERATIONS.md#deleted-points) within a day |
 | `EXPLAIN RETENTION SET <selector> <limit>` | What would expire with this rule and hasn't yet, and what would be kept that has expired and is still there |
 | `EXPLAIN RETENTION REMOVE <selector>` | The same without the rule |
 | `EXPLAIN MERGE` | The merges that would run now, one after the other |
@@ -157,10 +157,17 @@ command waits for its line, and for at most 10 seconds. A takeover by automatic 
 on, and so does stopping the server. Lines that wait for the disk take at most 1 MiB. Those that don't fit are missing
 in the file, and `/status` says so.
 
-**The file is opened for each line,** since administrative commands are rare. So another program can move it away, and a
-disk that was gone can come back, without a restart. Nova creates it with the mode 0600. It has to be a normal file: a
-symbolic link isn't followed, because whoever can write to the directory could make Nova write anywhere with one. A path
-inside the data directory is refused at the start, where `repair`, `restore`, and backups would meet it.
+**Lines that arrive while the disk synchronizes others are written together,** in their order and with one
+synchronization, so that many clients don't wait in line. Each client has its answer only after that. If the disk gets
+full on the way, the lines that are whole stay, the next one is missing, and those after it are tried again. If the
+synchronization fails, all of them count as missing and are cut off again, because a later one that succeeds says nothing
+about them: the system may have forgotten that it didn't write them. One synchronization covers at most 64 KiB.
+
+**The file is opened each time that lines are written,** since administrative commands are rare. So another program can
+move it away, and a disk that was gone can come back, without a restart. Nova creates it with the mode 0600. It has to
+be a normal file: a symbolic link isn't followed, because whoever can write to the directory could make Nova write
+anywhere with one. A path inside the data directory is refused at the start, where `repair`, `restore`, and backups
+would meet it.
 
 `repair --apply` and `restore` run without a server. They write to the log and, if it is set, to the file.
 
