@@ -984,7 +984,7 @@ All codes:
 `nova-cli` sends one command given as arguments, or starts an interactive session, similar to `redis-cli`:
 
 ```text
-$ cargo run --release -p nova-cli
+$ nova-cli
 nova> PING
 PONG
 nova> WRITE cpu.usage 1700000000000 42.5
@@ -1024,20 +1024,20 @@ reads each line as a command of its own.
 `nova-cli` connects to `127.0.0.1:7422` by default. Use a full address:
 
 ```bash
-cargo run --release -p nova-cli -- --address 127.0.0.1:7422 INFO
+nova-cli --address 127.0.0.1:7422 INFO
 ```
 
 or split host and port, matching common database-client conventions:
 
 ```bash
-cargo run --release -p nova-cli -- -h 127.0.0.1 -p 7422 INFO
+nova-cli -h 127.0.0.1 -p 7422 INFO
 ```
 
 The CLI also supports `NOVA_ADDRESS`, `NOVA_HOST`, `NOVA_PORT`, `NOVA_CLI_HISTORY`, and `--no-color`. Piped
 input is accepted and reuses one connection:
 
 ```bash
-printf 'PING\nINFO\n' | cargo run --release -p nova-cli -- --raw
+printf 'PING\nINFO\n' | nova-cli --raw
 ```
 
 ### Encryption
@@ -1046,8 +1046,8 @@ If the server has [an address for encrypted connections](OPERATIONS.md#encryptio
 which certificates to trust:
 
 ```bash
-cargo run --release -p nova-cli -- --address nova.example:7425 --tls
-cargo run --release -p nova-cli -- --address nova.example:7425 --tls-ca cert.pem
+nova-cli --address nova.example:7425 --tls
+nova-cli --address nova.example:7425 --tls-ca cert.pem
 ```
 
 - `--tls` trusts what your system trusts, so a certificate from a well-known issuer.
@@ -1068,7 +1068,7 @@ If the server [has a password](OPERATIONS.md#passwords), `nova-cli` takes it fro
 3. A question, if a person is at the terminal. What you type isn't shown.
 
 ```bash
-NOVA_PASSWORD_FILE=nova-password cargo run --release -p nova-cli -- INFO
+NOVA_PASSWORD_FILE=nova-password nova-cli INFO
 ```
 
 If the server [has several users](OPERATIONS.md#users), name yours with `--user` or `NOVA_USER`. Otherwise, the password is
@@ -1282,7 +1282,7 @@ then have been carried out or not.
 To check the connection, run:
 
 ```bash
-cargo run --release -p nova-cli -- DOCTOR
+nova-cli DOCTOR
 ```
 
 It says whether the server answers, whether the password is right, and which versions `nova-cli` and the server have. The

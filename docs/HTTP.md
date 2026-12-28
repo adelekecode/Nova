@@ -7,7 +7,7 @@ send a lot.
 HTTP is off until the server gets an address for it:
 
 ```bash
-cargo run --release -p nova-server -- --http-listen 127.0.0.1:7424
+nova-server --http-listen 127.0.0.1:7424
 ```
 
 Write two points, and read them again:

@@ -101,9 +101,13 @@ Redis, writes in batches, and keeps points while the server is away.
   can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
   Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use our package.
   [Queries](../../docs/COMMANDS.md#queries) has all of it.
-- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
-  one. When the connection is lost, the client connects again by itself, and commands wait until it has. Those
-  that were already sent are rejected, and you can repeat them.
+- **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
+  `RETENTION SET` as above. `NOPERM` says that one is missing.
+- **With [replicas](../README.md#replicas),** give the client an address that always leads to the primary. A replica
+  answers writes with the error `READONLY`.
+- **A point can be written again.** The same time and value change nothing, and another value replaces the old one, so
+  let one program write each series. When the connection is lost, the client connects again by itself, and commands wait
+  until it has. Those that were already sent are rejected, and you can repeat them.
 - **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing
   again can add a second point.
 - `ts.add` and `ts.create` take `LABELS` and `RETENTION`, as with Redis.

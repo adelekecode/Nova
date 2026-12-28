@@ -10,7 +10,7 @@ Other programs that can send this format, *remote write 1.0*, work in the same w
 Start Nova with an address for [HTTP](HTTP.md):
 
 ```bash
-cargo run --release -p nova-server -- --http-listen 127.0.0.1:7424
+nova-server --http-listen 127.0.0.1:7424
 ```
 
 Add this to `prometheus.yml`, and restart Prometheus:

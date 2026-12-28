@@ -95,9 +95,13 @@ To write many points that arrive one by one, or to read the answers to `QUERY` a
   can't read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them.
   Splitting at spaces only works while no label's value has one, so for queries `BY` a label, use our package.
   [Queries](../../docs/COMMANDS.md#queries) has all of it.
-- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
-  one. redis-py relies on this: when the connection is lost, it connects again and repeats the command, up to
-  10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
+- **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
+  `RETENTION SET` as above. `NOPERM` says that one is missing.
+- **With [replicas](../README.md#replicas),** give the client an address that always leads to the primary. A replica
+  answers writes with the error `READONLY`.
+- **A point can be written again.** The same time and value change nothing, and another value replaces the old one, so
+  let one program write each series. redis-py relies on this: when the connection is lost, it connects again and repeats
+  the command, up to 10 times. Afterwards you get a `redis.ConnectionError`, and can repeat it yourself.
 - **Give long queries more time** with `redis.Redis(..., socket_timeout=70)`. redis-py 8.2 otherwise gives up on an answer
   after 5 seconds and sends the query again, up to 10 times.
 - **Send the time with every point** if you want that. With `"*"`, the server takes its present time, so writing

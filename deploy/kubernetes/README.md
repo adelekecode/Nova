@@ -108,7 +108,26 @@ On `SIGTERM`, Nova gives clients up to 5 seconds and then writes everything in m
 that before Kubernetes kills it. If that isn't enough, it reads the rest from its log at the next start.
 
 `/metrics` and `/status` on the same port need a user with the right `read`.
-[Monitoring](../../docs/OPERATIONS.md#monitoring) says how to give Prometheus one.
+[Monitoring](../../docs/OPERATIONS.md#monitoring) says how to give Prometheus one. No Service leads to this port,
+because each pod has metrics of its own. Prometheus finds the pods by itself, and reads them with:
+
+```yaml
+scrape_configs:
+  - job_name: nova
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_number]
+        regex: nova;7423
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+    basic_auth:
+      username: prometheus
+      password_file: /etc/prometheus/nova-password
+```
+
+To look at one by hand: `kubectl port-forward nova-0 7423`, and then `curl -u default http://127.0.0.1:7423/status`.
 
 ## When the primary is gone
 

@@ -130,10 +130,14 @@ error ERR TSDB: the key does not exist
   read because of a damaged disk are named after `INCOMPLETE` at the end, so what comes before lacks them. Splitting at
   spaces only works while no label's value has one, so for queries `BY` a label, use [HTTP with
   JSON](../../docs/HTTP.md). [Queries](../../docs/COMMANDS.md#queries) has all of it.
-- **It is safe to write a point again.** The same time and value change nothing, and another value replaces the old
-  one. This matters here because `RedisClient` doesn't repeat a command by itself. When the connection is lost, you
-  get a `JedisConnectionException`. Repeat the command, and the client connects again. After a restart of the server
-  this can happen once for each connection that was open.
+- **Rights.** A [user](../../docs/OPERATIONS.md#users) needs `write` to write, `read` to read, and `admin` for
+  `RETENTION SET` as above. `NOPERM` says that one is missing.
+- **With [replicas](../README.md#replicas),** give the client an address that always leads to the primary. A replica
+  answers writes with the error `READONLY`.
+- **A point can be written again.** The same time and value change nothing, and another value replaces the old one, so
+  let one program write each series. This matters here because `RedisClient` doesn't repeat a command by itself. When
+  the connection is lost, you get a `JedisConnectionException`. Repeat the command, and the client connects again. After
+  a restart of the server this can happen once for each connection that was open.
 - **Send the time with every point** if you want that. `tsAdd` without a time takes the server's present time, so
   writing again can add a second point.
 - `tsAdd` and `tsCreate` take labels and a retention, as with Redis.

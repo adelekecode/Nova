@@ -5,6 +5,10 @@ How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) 
 *log* are explained in [ARCHITECTURE.md](../ARCHITECTURE.md#words), and so is [every
 file](../ARCHITECTURE.md#what-is-on-the-disk) of the data directory.
 
+The commands here are for an [installed](guides/installing.md) Nova. From a copy of the repository, write `cargo run
+--release -p nova-server --` in place of `nova-server`, and the same with `nova-cli`. [With the service](#as-a-service)
+and [with Docker](#with-docker), some need a little more, which stands there.
+
 ## Starting and stopping
 
 Nova listens on `127.0.0.1:7422` and stores data under `./nova-data` by default. Use `--listen`
@@ -146,7 +150,7 @@ mode. [RFC 0007](rfcs/0007-durability-modes.md) describes each guarantee.
 Nova keeps every point unless you set a limit, which counts from the timestamp of each point:
 
 ```bash
-cargo run --release -p nova-server -- --retention 30d
+nova-server --retention 30d
 ```
 
 The units are `ms`, `s`, `m`, `h`, `d`, `w`, and `y`. Clients can set other limits for some series with
@@ -275,8 +279,8 @@ Nova only listens on an address that other machines can reach if it has a passwo
 with it:
 
 ```bash
-(umask 077; cargo run --release -p nova-server -- password > nova-password)
-cargo run --release -p nova-server -- --listen 0.0.0.0:7422 --password-file nova-password
+(umask 077; nova-server password > nova-password)
+nova-server --listen 0.0.0.0:7422 --password-file nova-password
 ```
 
 With `umask`, nobody else can read the file. A password has 16 to 128 bytes without spaces. The data doesn't depend on it,
@@ -311,9 +315,9 @@ Nova, give each a user of its own that can only do what it needs. Then a stolen 
 anything, and you can replace one without touching the others:
 
 ```bash
-(umask 077; cargo run --release -p nova-server -- password --user sensors --rights write >> nova-users.toml)
-(umask 077; cargo run --release -p nova-server -- password --user grafana --rights read >> nova-users.toml)
-cargo run --release -p nova-server -- --users-file nova-users.toml
+(umask 077; nova-server password --user sensors --rights write >> nova-users.toml)
+(umask 077; nova-server password --user grafana --rights read >> nova-users.toml)
+nova-server --users-file nova-users.toml
 ```
 
 Each command makes a password and prints it in a comment, with what the server needs to know:
@@ -562,7 +566,7 @@ Nova can answer HTTP requests about itself on a separate address. This is off by
 [writing and querying over HTTP](HTTP.md):
 
 ```bash
-cargo run --release -p nova-server -- --status-listen 127.0.0.1:7423
+nova-server --status-listen 127.0.0.1:7423
 ```
 
 | Path | Answer |
@@ -759,8 +763,8 @@ backup on the same one is lost with it:
 
 ```bash
 mkdir -p /backups/nova
-cargo run --release -p nova-server -- --backup-dir /backups/nova
-cargo run --release -p nova-cli -- BACKUP START
+nova-server --backup-dir /backups/nova
+nova-cli BACKUP START
 ```
 
 The directory has to exist, so that nothing is written to the wrong disk when the right one is away. The server starts
@@ -862,7 +866,7 @@ container has it.
 A backup is only good if it can be restored, so check one from time to time, above all after copying it elsewhere:
 
 ```bash
-cargo run --release -p nova-server -- check-backup /backups/nova/2026-12-14T021500Z
+nova-server check-backup /backups/nova/2026-12-14T021500Z
 ```
 
 This reads every byte, and shows when the backup was made and what is in it. If it has no limits although you set
@@ -872,8 +876,8 @@ To restore it, stop the server and choose a data directory that is empty or does
 server:
 
 ```bash
-cargo run --release -p nova-server -- restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
-cargo run --release -p nova-server -- --data-dir ./nova-data-restored
+nova-server restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
+nova-server --data-dir ./nova-data-restored
 ```
 
 **As a service,** put the old data directory aside, and restore as the user `nova` into its place:
@@ -1113,7 +1117,7 @@ that newer version instead.
 nobody needs to run it. Stop the server first:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data
+nova-server repair --data-dir ./nova-data
 ```
 
 This changes nothing. `--apply` writes a new log with every intact write, including those after the damage. The
@@ -1126,7 +1130,7 @@ changes no log and exits with 1. If a newer version has used this database, repa
 records out as well, read the list first, which shows everything that would be dropped:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --apply --drop-unknown-records
+nova-server repair --data-dir ./nova-data --apply --drop-unknown-records
 ```
 
 This also keeps the original log, so nothing is lost for good. Nova never does this by itself.
@@ -1138,7 +1142,7 @@ Logs of earlier versions have no such start, but the first start of this version
 `--apply` changes nothing either. If an earlier version of Nova wrote this log, look at what it has like this:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --assume-log-format earlier
+nova-server repair --data-dir ./nova-data --assume-log-format earlier
 ```
 
 For any other log, use `current` and not `earlier`. Then add `--apply`. With the wrong format, the result would be wrong too,
@@ -1184,7 +1188,7 @@ block that reads well the second time points to memory or a disk that isn't reli
 The same command finds and repairs damaged blocks for good. Stop the server first:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data
+nova-server repair --data-dir ./nova-data
 ```
 
 A segment is made of blocks, each with up to 4,096 points of one series. The command reads every block and lists the
@@ -1275,7 +1279,7 @@ Points          At most:
 Then name the segment:
 
 ```bash
-cargo run --release -p nova-server -- repair --data-dir ./nova-data --accept-loss 17
+nova-server repair --data-dir ./nova-data --accept-loss 17
 ```
 
 This only says what would be given up. With `--apply`, answers no longer say that these points may be missing. What to
@@ -1307,7 +1311,7 @@ With the server stopped, this lists every segment in use, oldest first, with its
 points, and its first and last time. `--series` adds the points, times, and bytes of each series:
 
 ```bash
-cargo run --release -p nova-server -- segments --series --data-dir ./nova-data
+nova-server segments --series --data-dir ./nova-data
 ```
 
 Where two segments have a point for the same series and time, the one that is listed later is used. The command only
@@ -1607,7 +1611,7 @@ other programs on it.
 Check the settings without starting the server, for example before you restart it with a new file:
 
 ```bash
-cargo run --release -p nova-server -- check-config --config nova.toml
+nova-server check-config --config nova.toml
 ```
 
 This does everything that the server does before it opens the database, such as reading the password and looking up the
