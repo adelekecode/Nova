@@ -618,6 +618,27 @@ fn decode_strings(section: &[u8]) -> Result<Vec<Box<str>>, &'static str> {
     Ok(strings)
 }
 
+/// Counts the rows of the series section without reading their names.
+fn count_series(section: &[u8]) -> Result<usize, &'static str> {
+    let mut count = 0;
+    read_parts(section, |mut part| {
+        while !part.is_empty() {
+            let _metric: u64 = read_number(&mut part)?;
+            let labels: usize = read_number(&mut part)?;
+            if labels > MAX_STORED_LABELS {
+                return Err("a series has too many labels");
+            }
+            for _ in 0..2 * labels {
+                let _name: u64 = read_number(&mut part)?;
+            }
+            let _blocks: u64 = read_number(&mut part)?;
+            count += 1;
+        }
+        Ok(())
+    })?;
+    Ok(count)
+}
+
 /// Returns the key and the number of blocks of each series. [`SeriesKey::from_stored`] says which keys are
 /// accepted, which are more than any version wrote so far.
 fn decode_series(
@@ -628,6 +649,15 @@ fn decode_series(
 ) -> Result<Vec<(Arc<SeriesKey>, usize)>, &'static str> {
     let mut series: Vec<(Arc<SeriesKey>, usize)> = Vec::new();
     let mut names_bytes = 0;
+    if share.knows_none() {
+        // All series are new, so the index of all series gets its room at once. The rows are counted first, as the
+        // header's count comes from a file; anything wrong is left to the reading below, which names it.
+        if let Ok(count) = count_series(section)
+            && count as u64 == u64::from(header.series_count)
+        {
+            share.reserve(count);
+        }
+    }
     // The labels of one series at a time, borrowed from `strings`.
     let mut labels: Vec<(&str, &str)> = Vec::new();
     read_parts(section, |mut part| {
@@ -830,9 +860,17 @@ mod tests {
 
     /// Knows some series, as the index of all series does, and adds those it is given.
     #[derive(Default)]
-    struct Known(HashSet<Arc<SeriesKey>>);
+    struct Known(HashSet<Arc<SeriesKey>>, Option<usize>);
 
     impl ShareKeys for Known {
+        fn knows_none(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        fn reserve(&mut self, series: usize) {
+            self.1 = Some(series);
+        }
+
         fn known(&mut self, text: &dyn SeriesText) -> Option<Arc<SeriesKey>> {
             self.0.get(text).cloned()
         }
@@ -862,7 +900,7 @@ mod tests {
             .iter()
             .map(|key| Arc::new(key.parse().unwrap()))
             .collect();
-        let mut sharing = Known(known.iter().cloned().collect());
+        let mut sharing = Known(known.iter().cloned().collect(), None);
         let shared = decode_series(&header(rows.len()), &section, &names, &mut sharing);
         let keys = |found: &Result<Vec<(Arc<SeriesKey>, usize)>, &'static str>| {
             found.clone().map(|series| {
@@ -873,6 +911,9 @@ mod tests {
             })
         };
         assert_eq!(keys(&alone), keys(&shared));
+        // Room is made only for the series of a file that has as many as its header says, and only if all are new.
+        let room = (known.is_empty() && shared.is_ok()).then_some(rows.len());
+        assert_eq!(sharing.1, room);
         if let Ok(series) = &shared {
             for (key, _) in series {
                 let same = known.iter().find(|known| **known == *key);
@@ -930,6 +971,29 @@ mod tests {
         ];
         for (rows, expected) in damaged {
             assert_eq!(decode_both(&names, rows, &known), Err(expected), "{rows:?}");
+        }
+    }
+
+    /// A header that says that a file has more series than it has makes no room for them, and is named as before.
+    #[test]
+    fn a_wrong_count_makes_no_room() {
+        let names: Vec<Box<str>> = ["a", "b"].into_iter().map(Into::into).collect();
+        let mut section = Parts::default();
+        for metric in [0, 1] {
+            let row: [u64; 3] = [metric, 0, 1];
+            section.add(|part| row.iter().for_each(|number| write_varint(*number, part)));
+        }
+        let section = section.finish();
+        for (count, room) in [(2, Some(2)), (1_000_000, None)] {
+            let mut sharing = Known::default();
+            let found = decode_series(&header(count), &section, &names, &mut sharing);
+            assert_eq!(sharing.1, room);
+            let expected = if room.is_some() {
+                Ok(2)
+            } else {
+                Err("header does not match the index")
+            };
+            assert_eq!(found.map(|series| series.len()), expected);
         }
     }
 
