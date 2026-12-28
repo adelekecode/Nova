@@ -302,6 +302,12 @@ impl Shared {
         Some(time).filter(|time| *time > i64::MIN)
     }
 
+    /// Returns the time at which points arrive now, by the clock that decides when they expire. On a follower, its
+    /// primary took them a little earlier.
+    pub(crate) fn arrival_time(&self) -> Option<i64> {
+        Some(self.now().wall.min(self.removal_time()?))
+    }
+
     /// Notes that everything so far came before the end of the log.
     fn note_opened(&self, log: &ActiveLog) {
         if let Some(end) = log.end_position() {

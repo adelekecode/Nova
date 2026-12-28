@@ -130,6 +130,9 @@ struct Work {
     /// Like [`RollupProgress::complete`](nova_storage::RollupProgress::complete), but without the series for which
     /// there is no room.
     complete: i64,
+    /// Up to when points had arrived at the last look, by the clock at that time. Unlike `complete`, this goes back with
+    /// the clock, so a period ends as soon as ever once a clock that was ahead is right again.
+    arrived: i64,
     /// Series whose values could not be created, because a limit is reached.
     refused: BTreeSet<SeriesKey>,
     /// When they were last tried.
@@ -345,12 +348,16 @@ impl Roller {
             return Ok(false);
         };
         let now = shared.now();
-        let work = self.work.entry(rule.number).or_insert_with(|| Work {
-            complete: shared.complete_time(rule.number),
-            refused: BTreeSet::new(),
-            refused_at: Instant::now(),
-            is_unrecorded: false,
-            last_round: now.steady,
+        let work = self.work.entry(rule.number).or_insert_with(|| {
+            let complete = shared.complete_time(rule.number);
+            Work {
+                complete,
+                arrived: complete,
+                refused: BTreeSet::new(),
+                refused_at: Instant::now(),
+                is_unrecorded: false,
+                last_round: now.steady,
+            }
         });
         let is_open = |left: &LeftSegment| !left.is_covered;
         let Some(first) = left.segments.iter().position(is_open) else {
@@ -368,18 +375,20 @@ impl Roller {
                 work.is_unrecorded = true;
                 result?;
             }
+            work.arrived = work.arrived.max(left.arrived.unwrap_or(i64::MIN));
             work.finish(&shared, rule, left.arrived)?;
             return Ok(false);
         };
 
         let is_catching_up = work.complete == i64::MIN;
-        let has_ended = |time| rule.period(time) > rule.period(work.complete);
+        // An earlier one is there only after the clock was set back.
+        let is_another = |time| rule.period(time) != rule.period(work.arrived);
         let width = Duration::from_millis(rule.rollup.width_ms.unsigned_abs());
         let is_low = shared.disk_shortage().is_some();
         let is_due = is_catching_up
             || is_low
-            || left.arrived.is_none_or(has_ended)
-            // In case that the clock was set back.
+            || left.arrived.is_none_or(is_another)
+            // In case that the clock was set back within a period.
             || now.steady.saturating_sub(work.last_round) >= width;
         // Moving points to disk needs the same space, and frees memory.
         let has_to_wait = is_low && shared.read_memory().sealed_count() > 0;
@@ -421,6 +430,7 @@ impl Roller {
             Some(_) if is_catching_up => None,
             Some(_) => left.segments[first + next.len() - 1].closed,
         };
+        work.arrived = complete.unwrap_or(work.arrived);
         work.finish(&shared, rule, complete)?;
         Ok(true)
     }
@@ -622,13 +632,13 @@ impl Shared {
             if !series.any(|series| rule.selects(series.key())) {
                 left.is_covered = true;
                 let notes = &mut self.lock_files().notes;
-                notes.cover(&left.segment, rule.number);
+                notes.note_unconcerned(&left.segment, rule.number);
             }
         }
         Some(Left { segments, arrived })
     }
 
-    fn complete_time(&self, number: u64) -> i64 {
+    pub(super) fn complete_time(&self, number: u64) -> i64 {
         let files = self.lock_files();
         let mut progress = files.store.rollups().iter();
         let progress = progress.find(|progress| progress.number == number);

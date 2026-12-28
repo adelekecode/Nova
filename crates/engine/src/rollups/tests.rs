@@ -1147,15 +1147,28 @@ enum Step {
     /// From and to so many milliseconds ago. Some of it can have expired.
     Delete(Option<u8>, i64, i64),
     Advance(i64),
+    /// The clock is wrong by some milliseconds for a moment. Meanwhile, points arrive as in `Write`, with the right
+    /// times, and perhaps a round runs before or after them.
+    WrongClock(i64, u8, Vec<(i64, u8)>, [bool; 2]),
     Settle,
     Reopen,
 }
 
 fn steps() -> impl Strategy<Value = Vec<Step>> {
     let age = || 0..3 * HOUR;
-    let points = vec((age(), any::<u8>()), 1..6);
+    let points = || vec((age(), any::<u8>()), 1..6);
+    let wrong_by = select(vec![
+        2 * DAY,
+        5 * HOUR,
+        2 * MINUTE,
+        -2 * MINUTE,
+        -2 * HOUR,
+        -DAY,
+    ]);
     let step = prop_oneof![
-        8 => (0_u8..3, points).prop_map(|(series, points)| Step::Write(series, points)),
+        8 => (0_u8..3, points()).prop_map(|(series, points)| Step::Write(series, points)),
+        2 => (wrong_by, 0_u8..3, points(), any::<[bool; 2]>())
+            .prop_map(|(millis, series, points, rounds)| Step::WrongClock(millis, series, points, rounds)),
         2 => (prop::option::of(0_u8..3), 0..9 * HOUR, 0..4 * HOUR)
             .prop_map(|(series, end, length)| Step::Delete(series, end + length, end)),
         2 => select(vec![MINUTE, 20 * MINUTE, 2 * HOUR]).prop_map(Step::Advance),
@@ -1182,7 +1195,9 @@ proptest! {
     #[test]
     fn agrees_with_a_model(steps in steps(), width in select(vec![MINUTE, 7 * MINUTE, HOUR])) {
         let directory = tempdir().unwrap();
-        let setup = Setup { retention: "3h", ..Setup::default() };
+        // Nothing is removed by a clock that is wrong for a moment.
+        let delay = Duration::from_secs(600);
+        let setup = Setup { retention: "3h", delay, ..Setup::default() };
         let mut engine = setup.open(directory.path());
         let rule = Rollup { name: "r".into(), ..rollup("cpu", width) };
         engine.set_rollup(rule).unwrap();
@@ -1230,6 +1245,20 @@ proptest! {
                     }
                 }
                 Step::Advance(millis) => setup.clock.advance(millis),
+                Step::WrongClock(millis, index, points, rounds) => {
+                    let points = points.iter().map(|&(age, value)| (now - age, f64::from(value)));
+                    let points: Vec<_> = points.collect();
+                    setup.clock.jump(millis);
+                    if rounds[0] {
+                        roll(&engine);
+                    }
+                    write_values(&engine, &series(index), points.clone());
+                    model[usize::from(index)].extend(points);
+                    if rounds[1] {
+                        roll(&engine);
+                    }
+                    setup.clock.jump(-millis);
+                }
                 Step::Reopen => {
                     drop(engine);
                     engine = setup.open(directory.path());

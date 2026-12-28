@@ -1539,7 +1539,7 @@ impl Checkpointer {
             };
             if let Some(segment) = &segment {
                 let notes = &mut self.shared.lock_files().notes;
-                notes.add(segment, sealed.closed, sealed.end);
+                notes.add(segment, &sealed);
             }
             self.uncommitted.extend(segment.clone());
             // The points can leave memory before the commit, because the logs still have them.
@@ -1691,11 +1691,13 @@ impl Checkpointer {
             return Some(cutoffs);
         }
         let told = self.shared.rollups_waited_for();
+        let lacking = self.shared.points_lacking(cutoffs.rollups());
         let files = self.shared.lock_files();
         // A rollup can also be done with segments that can't be read anymore.
         let needs = Needs::new(
             files.store.live_numbers(),
             files.store.rollups(),
+            &lacking,
             &self.shared.deletions(),
             told,
         );

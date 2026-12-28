@@ -559,6 +559,9 @@ Nova has not had a release yet.
   cut is calculated again, and queries by the name of the rollup have it in the meantime. A replica keeps these points as
   well, and answers the same way. Only if its disk is almost full and nothing else makes room does it let them go, and then
   it takes the value from its primary instead of calculating it from the points that are left.
+- **Rollups go on at once after the clock was set back.** If the clock was ahead for a while, the next round of a rollup
+  could take as long as its period to come. Now rounds follow the corrected clock, and points that expire meanwhile stay
+  until the rollup has them.
 - **A replica carries out every deletion that its primary accepted.** Each server removes expired points at its own pace.
   If the replica had already removed some that a deletion near the retention limit cut a rollup's period from, it refused
   the deletion and got a new copy of the whole database. Now it carries it out and takes the new value of the period from

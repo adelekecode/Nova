@@ -10,7 +10,11 @@ use nova_storage::{DeletedValues, RollupProgress, Segment, SegmentStore, segment
 use nova_types::SeriesKey;
 
 use super::{RollupRule, Rollups};
-use crate::deletions::{Deletion, Deletions};
+use crate::{
+    Shared,
+    deletions::{Deletion, Deletions},
+    memory::{RollupPlace, Sealed},
+};
 
 /// Which points every rollup has, at one moment. All others must not be removed because they expired.
 #[derive(Clone, Debug)]
@@ -25,26 +29,65 @@ pub struct Needs {
     told: Option<HashSet<u64>>,
 }
 
+/// Since when a rollup can lack points. While the clock only goes forward, it has every point that arrived before it was
+/// complete. But if it was complete by a clock that was ahead, or if the clock was set back since, then points arrive at
+/// an earlier time than that, also ones that haven't expired. So these times come from the points that it lacks.
+#[derive(Clone, Copy, Debug)]
+pub struct Lacking {
+    /// Every point that arrived before this time is in the rollup, except for those from `oldest` on.
+    arrived: i64,
+    /// The earliest timestamp of those points of which nobody knows when they arrived.
+    oldest: i64,
+}
+
+impl Lacking {
+    pub const fn new(complete: i64) -> Self {
+        Self {
+            arrived: complete,
+            oldest: i64::MAX,
+        }
+    }
+
+    /// Returns whether a segment with points that arrived from some time on would change this. If that time is still to
+    /// come, the clock was ahead, so it says nothing.
+    fn is_changed_by(&self, arrived: Option<i64>, now: i64) -> bool {
+        arrived.is_none_or(|arrived| arrived < self.arrived || arrived > now)
+    }
+
+    /// Adds a segment that the rollup isn't done with.
+    pub fn add(&mut self, arrived: Option<i64>, oldest: Option<i64>, now: i64) {
+        match arrived.filter(|arrived| *arrived <= now) {
+            Some(arrived) => self.arrived = self.arrived.min(arrived),
+            None => self.oldest = self.oldest.min(oldest.unwrap_or(i64::MAX)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Progress {
-    complete: i64,
+    lacking: Lacking,
     /// The numbers of the segments that it is done with.
     done: HashSet<u64>,
 }
 
 impl Needs {
-    /// Collects them from the numbers of all segments, oldest first, and how many of these each rollup is done with.
-    /// A follower gives those whose rounds points wait for.
+    /// Collects them from the numbers of all segments, oldest first, how many of these each rollup is done with, and what
+    /// each lacks, by its number. A follower gives those whose rounds points wait for.
     pub fn new(
         segments: &[u64],
         rollups: &[RollupProgress],
+        lacking: &HashMap<u64, Lacking>,
         deletions: &Deletions,
         told: Option<HashSet<u64>>,
     ) -> Self {
         let progress = |rollup: &RollupProgress| {
             let done = segments.iter().zip(0..rollup.done_segments);
             let progress = Progress {
-                complete: rollup.complete,
+                // One without an entry is new, and has nothing yet.
+                lacking: lacking
+                    .get(&rollup.number)
+                    .copied()
+                    .unwrap_or(Lacking::new(i64::MIN)),
                 done: done.map(|(number, _)| *number).collect(),
             };
             (rollup.number, progress)
@@ -122,7 +165,8 @@ impl Needs {
             let Some(progress) = progress.filter(|progress| progress.done.contains(&number)) else {
                 return i64::MIN;
             };
-            first = first.min(rule.period(cutoff(progress.complete)));
+            let Lacking { arrived, oldest } = progress.lacking;
+            first = first.min(rule.period(cutoff(arrived).min(oldest)));
         }
         first
     }
@@ -187,21 +231,25 @@ pub struct Notes {
 struct Note {
     /// Every point that arrived before this time is in this segment or an earlier one. Not set if nobody knows.
     closed: Option<i64>,
+    /// The earliest time that the clock had when one of its points arrived. Not set if nobody knows.
+    arrived: Option<i64>,
     /// The position in the stream of replication after the last change in it. Not set if nobody knows.
     end: Option<u64>,
     /// The numbers of rollups that have all of its points, or most of them. The manifest may not say so yet.
     covered: HashSet<u64>,
+    /// The numbers of rollups that it has no points for.
+    unconcerned: HashSet<u64>,
 }
 
 impl Notes {
     /// Notes when a new segment of memory stopped to take points.
-    pub fn add(&mut self, segment: &Segment, closed: Option<i64>, end: Option<u64>) {
+    pub fn add(&mut self, segment: &Segment, sealed: &Sealed) {
         if let Some(number) = segment_number(segment) {
-            let covered = HashSet::new();
             let note = Note {
-                closed,
-                end,
-                covered,
+                closed: sealed.closed,
+                arrived: sealed.segment.arrived(),
+                end: sealed.end,
+                ..Note::default()
             };
             self.segments.insert(number, note);
         }
@@ -216,8 +264,13 @@ impl Notes {
         // Their order is that of their times.
         let note = notes.reduce(|earlier, later| Note {
             closed: later.closed,
+            arrived: earlier
+                .arrived
+                .zip(later.arrived)
+                .map(|(earlier, later)| earlier.min(later)),
             end: later.end,
             covered: &earlier.covered & &later.covered,
+            unconcerned: &earlier.unconcerned & &later.unconcerned,
         });
         if let (Some(number), Some(note)) = (merged.and_then(segment_number), note) {
             self.segments.insert(number, note);
@@ -226,6 +279,16 @@ impl Notes {
 
     pub fn closed(&self, segment: &Segment) -> Option<i64> {
         self.get(segment)?.closed
+    }
+
+    /// Returns the earliest time that the clock had when a point of a segment arrived, if it is known.
+    fn arrived(&self, segment: &Segment) -> Option<i64> {
+        self.get(segment)?.arrived
+    }
+
+    fn is_unconcerned(&self, segment: &Segment, rollup: u64) -> bool {
+        let note = self.get(segment);
+        note.is_some_and(|note| note.unconcerned.contains(&rollup))
     }
 
     /// Returns the position after the last change in a segment, if it is known.
@@ -238,7 +301,16 @@ impl Notes {
         note.is_some_and(|note| note.covered.contains(&rollup))
     }
 
-    /// Notes that a rollup has the points of a segment, or that there are none for it.
+    /// Notes that a segment has no points for a rollup.
+    pub fn note_unconcerned(&mut self, segment: &Segment, rollup: u64) {
+        self.cover(segment, rollup);
+        if let Some(number) = segment_number(segment) {
+            let note = self.segments.entry(number).or_default();
+            note.unconcerned.insert(rollup);
+        }
+    }
+
+    /// Notes that a rollup has the points of a segment.
     pub fn cover(&mut self, segment: &Segment, rollup: u64) {
         if let Some(number) = segment_number(segment) {
             let note = self.segments.entry(number).or_default();
@@ -300,4 +372,60 @@ pub fn divisions(store: &SegmentStore) -> BTreeSet<usize> {
         .chain(store.unusable_places())
         .filter(|&place| 0 < place && place < store.segments().len())
         .collect()
+}
+
+impl Shared {
+    /// Returns since when each rollup can lack points, by its number.
+    pub fn points_lacking(&self, rollups: &Rollups) -> HashMap<u64, Lacking> {
+        let rules = rollups.active();
+        rules
+            .map(|rule| (rule.number, self.points_lacking_in(rule)))
+            .collect()
+    }
+
+    /// Mostly, no segment has points from before the rollup was complete, so none is looked into.
+    fn points_lacking_in(&self, rule: &RollupRule) -> Lacking {
+        let mut lacking = Lacking::new(self.complete_time(rule.number));
+        if lacking.arrived == i64::MIN {
+            return lacking;
+        }
+        let now = self.now().wall;
+        // In this order, since points go from memory to disk. Those that arrive from now on can't have expired by now.
+        let in_memory: Vec<_> = {
+            let memory = self.read_memory();
+            let segments = memory.newest_first().filter(|segment| !segment.is_empty());
+            let times = segments.map(|segment| (segment.arrived(), segment.oldest()));
+            times
+                .filter(|(arrived, _)| lacking.is_changed_by(*arrived, now))
+                .collect()
+        };
+        if !in_memory.is_empty() && self.has_points_in_memory(rule) {
+            for (arrived, oldest) in in_memory {
+                lacking.add(arrived, oldest, now);
+            }
+        }
+        let (disk, done) = {
+            let memory = self.read_memory();
+            let place = RollupPlace::find(memory.rollups(), rule.number);
+            (memory.disk(), place.done)
+        };
+        let on_disk: Vec<_> = {
+            let notes = &self.lock_files().notes;
+            let left = disk.iter().skip(done);
+            let left = left.filter(|segment| !notes.is_unconcerned(segment, rule.number));
+            let left = left.map(|segment| (segment, notes.arrived(segment)));
+            left.filter(|(_, arrived)| lacking.is_changed_by(*arrived, now))
+                .collect()
+        };
+        // Looking at all series can take long, so not while the files are locked.
+        for (segment, arrived) in on_disk {
+            if segment.series().any(|series| rule.selects(series.key())) {
+                lacking.add(arrived, segment.span().map(|(oldest, _)| oldest), now);
+            } else {
+                let notes = &mut self.lock_files().notes;
+                notes.note_unconcerned(segment, rule.number);
+            }
+        }
+        lacking
+    }
 }
