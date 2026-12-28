@@ -62,8 +62,10 @@ Your data is whole.
 Nova keeps two copies of each small file that it can't do without: `MANIFEST` in `segments/`, and `RULES`, `DELETIONS`,
 and `DESCRIPTIONS`. The second one ends in `.2`. If one copy is missing or damaged, Nova uses the other and writes both
 again. **So these messages mean that both are gone**, mostly because files were deleted or copied in part, or because
-the disk is failing. `GAPS`, which only exists once points were lost, has one copy. Nova also starts by itself with [damaged logs](problems/damaged-log.md) and with [segments that
-can't be read](problems/segments-missing.md), and says so on `/status`.
+the disk is failing. Only `GAPS` has a single copy. It exists once points were lost, and says which.
+
+Nova starts by itself with [damaged logs](problems/damaged-log.md) and with [segments that can't be
+read](problems/segments-missing.md), and says so on `/status`.
 
 **First make a copy of the whole data directory**, while Nova is stopped. Then:
 
