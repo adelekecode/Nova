@@ -133,6 +133,8 @@ pub struct Prepared {
     wants_copy: bool,
     /// The primary that the settings name, which counts only for an empty data directory.
     replica_of: Option<String>,
+    /// Why a replica doesn't follow the primary that its file names: the address can't be one.
+    unusable_address: Option<String>,
     lost_copy: lost::LostCopy,
     bad_copies: bad_copy::BadCopies,
 }
@@ -208,6 +210,7 @@ pub fn prepare(
         .filter(|state| state.role == Role::Off)
         .map(|state| (state.stream, state.terms.clone()));
     let stored = stored.filter(|state| state.role != Role::Off);
+    let is_stored = stored.is_some();
     let mut state = match stored {
         Some(state) if (state.role == Role::Witness) != witness => {
             if witness {
@@ -245,6 +248,23 @@ pub fn prepare(
     if state.role == Role::Off {
         return off(settings);
     }
+    // Before anything is stored: once the file has the role, `replica_of` no longer counts, so an address that can't be
+    // followed would stay.
+    let (mut follow, mut unusable_address) = (None, None);
+    if state.role == Role::Replica {
+        if !is_stored {
+            let checked = client_options(&state.address, settings)
+                .context("replica_of names the primary that this server follows")?;
+            follow = Some(checked);
+        } else if let Err(error) = check_address(&state.address) {
+            unusable_address = Some(format!(
+                "the address of the primary in {STATE_FILE_NAME} can't be followed: {error:#}. This replica follows no \
+                 primary until REPLICA OF names one"
+            ));
+        } else {
+            follow = Some(client_options(&state.address, settings)?);
+        }
+    }
     let mut failover = failover::plan(directory, &settings.failover)?;
     if let Some(plan) = &mut failover
         && state.role != Role::Witness
@@ -273,9 +293,14 @@ pub fn prepare(
     let lost_copy = lost::at_start(directory, state.role, installed)?;
     let bad_copies = bad_copy::at_start(directory, state.role);
     let copied = copy::About::read(&directory.join(copy::COPIED_NAME))?;
-    let follow = (state.role == Role::Replica)
-        .then(|| client_options(&state.address, settings))
-        .transpose()?;
+    if let Some(failure) = &unusable_address {
+        warn!(%failure, "a replica can't follow its primary");
+        // Only in memory, so that `INFO`, `REPLICA`, and refusals don't show it. The file keeps it until `REPLICA OF`.
+        state.address.clear();
+    }
+    if state.role != Role::Replica {
+        follow = None;
+    }
     let connect: Connect = {
         let settings = settings.clone();
         Arc::new(move |address: &str| client_options(address, &settings))
@@ -298,6 +323,7 @@ pub fn prepare(
         max_lag_ms: (settings.max_lag_ms > 0).then_some(settings.max_lag_ms),
         failover,
         replica_of: settings.replica_of.clone(),
+        unusable_address,
     }))
 }
 
@@ -524,11 +550,12 @@ fn save(path: &Path, state: &ReplicationState) -> anyhow::Result<()> {
     write().with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// How a replica connects to its primary.
+/// How a replica connects to its primary. Every address that it may follow comes here before it is stored.
 fn client_options(
     address: &str,
     settings: &ReplicationSettings,
 ) -> anyhow::Result<nova_client::Options> {
+    check_address(address)?;
     let mut options = nova_client::Options::new(address);
     if let Some(file) = &settings.primary_password_file {
         let password = crate::read_password(Some(file), Err(std::env::VarError::NotPresent))?;
@@ -570,6 +597,37 @@ fn encrypt(
     _ca: Option<&Path>,
 ) -> anyhow::Result<nova_client::Options> {
     bail!("primary_tls needs a build with the feature `tls`")
+}
+
+/// Refuses an address that no primary can have, and that would change what `INFO`, `REPLICA`, and the log show: one
+/// with an empty host, control characters, white space, or `=`, or without a port. Any other host counts, also the name
+/// of a container with underscores, or an IPv6 address in brackets with a zone.
+fn check_address(address: &str) -> anyhow::Result<()> {
+    let is_bad =
+        |character: char| character.is_control() || character.is_whitespace() || character == '=';
+    let why = if let Some(bad) = address.chars().find(|&character| is_bad(character)) {
+        if bad == '=' {
+            "it has =".to_owned()
+        } else if bad.is_control() {
+            "it has a control character".to_owned()
+        } else {
+            "it has white space".to_owned()
+        }
+    } else {
+        match address.rsplit_once(':') {
+            None => "it has no port".to_owned(),
+            Some((host, _)) if host.is_empty() || host == "[]" => "its host is empty".to_owned(),
+            Some((_, port)) if port.parse::<u16>().is_err() => {
+                format!("its port {port} isn't a number up to 65535")
+            }
+            Some(_) => return Ok(()),
+        }
+    };
+    let shown = crate::commands::one_line(address.to_owned());
+    bail!(
+        "\"{shown}\" can't be the address of a primary, since {why}. An address is a host and a port, such as \
+         10.0.0.5:7422"
+    )
 }
 
 /// Whether an address is on this machine.
@@ -856,6 +914,7 @@ impl Hub {
             connect,
             wants_copy,
             replica_of,
+            unusable_address,
             lost_copy,
             bad_copies,
         } = prepared;
@@ -869,7 +928,10 @@ impl Hub {
             durable: watch::channel(()).0,
             slots: Arc::new(Semaphore::new(MAX_REPLICAS)),
             replicas: Mutex::default(),
-            following: Mutex::default(),
+            following: Mutex::new(Following {
+                failure: unusable_address,
+                ..Following::default()
+            }),
             follow: Mutex::new(follow),
             retarget: watch::Sender::new(0),
             name,
@@ -1405,6 +1467,10 @@ impl Hub {
         }
         let state = self.lock_state();
         Some(match state.role {
+            Role::Replica if state.address.is_empty() => Refusal::new(
+                "READ_ONLY",
+                "this server is a replica, and follows no primary for now",
+            ),
             Role::Replica => Refusal::new(
                 "READ_ONLY",
                 format!("this server is a replica; write to {}", state.address),

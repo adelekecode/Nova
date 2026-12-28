@@ -414,8 +414,9 @@ fn settings() -> Vec<Setting> {
         .in_bytes(),
         setting(
             "replica_of",
-            "Address of the primary that this server follows, such as 10.0.0.5:7422. It only counts for an empty \
-             data directory: after the first start, the stored role counts",
+            "Address of the primary that this server follows, such as 10.0.0.5:7422. Its host is a name, an IPv4 \
+             address, or an IPv6 address in brackets, without white space, control characters, or =. It only counts \
+             for an empty data directory: after the first start, the stored role counts",
             |config| &mut config.replication.replica_of,
         ),
         setting(
