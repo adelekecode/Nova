@@ -208,7 +208,7 @@ test("a backup that never arrives as it is listed is waited for, and then the on
     assert.match(await until("a problem", async () => (await about(database)).problem), /keeps asking for about an hour, and then takes the one before it/);
     assert.ok(!existsSync(folderOf(database)));
   }
-  const timeOf = (name) => Date.parse(name.replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
+  const timeOf = (name) => Date.parse(name.slice(0, 20).replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
   for (const [index, database] of databases.entries()) {
     cookie = database.cookie;
     await running(database);
