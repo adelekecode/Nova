@@ -78,9 +78,8 @@ for the seconds it takes to copy its folder, so that the copy is whole, and star
 encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 
 - **Encrypted with `BACKUP_KEY`.** Nobody can read a file without the key, not Cloudflare and not somebody with the R2
-  token. Each file also only opens as the backup of its own database, from its own time, so nobody with the token can
-  pass one off as another. Without the key, no backup can be read, so keep it in your password manager too. Backups from
-  before this server could do that are still read, and are gone after 8 days.
+  token. Keep the token secret all the same, as it gives access to the files themselves. Without the key, no backup can be
+  read, so keep it in your password manager too.
 - **Locked for 7 days.** A rule of the bucket keeps anybody from deleting or replacing a backup in its first week, even
   the VPS. A server that was broken into can't take the backups with it.
 - **Made up for.** What fails is tried again three more times in the same night, 15 minutes apart. If the server wasn't
@@ -150,8 +149,6 @@ when it is. Those of a database that didn't start come last, after all others. P
   the server again.
 - If the storage lists a backup but never sends it, or not with its size, the server asks for an hour and then takes the
   one before it. The console says to the owner, and the admin site to you, that there is a newer one.
-- If the newest backup was made with another `BACKUP_KEY`, the server doesn't take an older one, which would lack points.
-  Put the key back, or restore an older one by hand, as below.
 - A database that ever had a backup never starts empty by itself. If the storage says that it has none, or if the
   `BACKUP_` settings are missing, the database waits, and the server keeps looking. That is mostly a wrong setting, so the
   log says it once for all databases that wait for the same reason. The admin site has the reason of each.

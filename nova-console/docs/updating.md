@@ -100,8 +100,8 @@ Compare the numbers from step 5 as well, and write a point to a database of your
 4. Look at the log as above. An older version may lack some of these lines, but `a database is running` and
    `a database didn't start` have been there for long.
 
-**An older server can't read newer backups.** Those that begin with `NOVABAK2` need a server from after 28 December 2026.
-If you go back to one from before, it only restores backups from before the update.
+**Going back by one version keeps every backup readable.** A server writes a new format of backups only from the version
+after the one that could first read it. If you go back further, it may only restore older backups.
 
 **Postgres stays as it is.** An update only adds tables and columns, which the older server leaves alone. Don't put an
 older copy of it back: databases, keys and accounts made since then would be missing.

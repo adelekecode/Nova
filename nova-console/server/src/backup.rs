@@ -49,11 +49,15 @@ use crate::{
 /// The beginning of every backup, so that a wrong file is recognized. After it come the mark of the key, the nonce, and
 /// the encrypted parts. Each part can only be read as what it is: a part of this backup of this database.
 const MAGIC: &[u8; 8] = b"NOVABAK2";
-/// Backups from before had no mark of the key, and didn't say whose they are. The bucket deletes them after 8 days, so
-/// a later version doesn't need to read them.
+/// The format from before has no mark of the key, and doesn't say whose backup it is. Once new ones aren't written in it
+/// anymore, the bucket deletes the last after 8 days, and a later version doesn't need to read them.
 const MAGIC_BEFORE: &[u8; 8] = b"NOVABAK1";
 /// Tells one key from another, and nothing about either.
 const KEY_MARK: usize = 8;
+/// Whether new backups are bound to what they are. Every server that can read them can write them, but the one before
+/// it can't read them. So this version only reads them, and the next one writes them: then a server can go back by one
+/// version and still restore everything.
+const WRITES_BOUND: bool = false;
 /// Bytes that are encrypted together. Each part can be checked on its own, so a backup of any size needs little memory.
 const PART: usize = 64 * 1024;
 /// What encryption adds to each part.
@@ -499,7 +503,7 @@ async fn back_up(
         let (from, to, key) = (copy.clone(), packed.clone(), backups.key);
         // The copy goes as soon as it is packed, as sending can take long.
         blocking(move || {
-            pack(&from, &to, &key, &about)?;
+            pack(&from, &to, &key, &about, writes_bound())?;
             remove(&from)
         })
         .await?;
@@ -608,7 +612,7 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
             // Nothing opens the database here, so nobody knows whether it is whole.
             kind: Kind::Unchecked,
         };
-        pack(&folder, &packed, &backups.key, &about)?;
+        pack(&folder, &packed, &backups.key, &about, writes_bound())?;
         send(&http, backups, &about, &packed).await
     }
     .await;
@@ -720,6 +724,11 @@ impl std::fmt::Display for OtherKey {
 
 impl std::error::Error for OtherKey {}
 
+/// `WRITES_BOUND`, unless a test wants them bound. A program that is built for use has no such switch.
+fn writes_bound() -> bool {
+    WRITES_BOUND || (cfg!(debug_assertions) && std::env::var_os("TEST_BOUND_BACKUPS").is_some())
+}
+
 fn mark_of(key: &[u8; 32]) -> anyhow::Result<[u8; KEY_MARK]> {
     let mark = hmac(key, "the mark of the key in a backup of Nova Console")?;
     Ok(mark[..KEY_MARK].try_into()?)
@@ -727,17 +736,29 @@ fn mark_of(key: &[u8; 32]) -> anyhow::Result<[u8; KEY_MARK]> {
 
 /// Packs a folder into one encrypted file: the magic bytes, the mark of the key, the nonce, and then the encrypted parts
 /// of a `.tar.gz`.
-fn pack(folder: &Path, to: &Path, key: &[u8; 32], about: &About) -> anyhow::Result<()> {
+///
+/// Without `is_bound`, it has the format from before, with neither the mark nor what the backup is.
+fn pack(
+    folder: &Path,
+    to: &Path,
+    key: &[u8; 32],
+    about: &About,
+    is_bound: bool,
+) -> anyhow::Result<()> {
     let mut file = BufWriter::new(File::create(to)?);
     let mut nonce = [0; NONCE];
     getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("no random numbers: {error}"))?;
-    file.write_all(MAGIC)?;
-    file.write_all(&mark_of(key)?)?;
+    if is_bound {
+        file.write_all(MAGIC)?;
+        file.write_all(&mark_of(key)?)?;
+    } else {
+        file.write_all(MAGIC_BEFORE)?;
+    }
     file.write_all(&nonce)?;
     let encryptor = EncryptorBE32::from_aead(XChaCha20Poly1305::new(key.into()), (&nonce).into());
     let sealing = Sealing {
         encryptor: Some(encryptor),
-        bound: about.bound(),
+        bound: if is_bound { about.bound() } else { Vec::new() },
         buffer: Vec::with_capacity(PART),
         out: file,
     };
@@ -1468,7 +1489,7 @@ mod tests {
             at: time::now(),
             kind: Kind::Whole,
         };
-        pack(&source, &packed, &backups.key, &about).unwrap();
+        pack(&source, &packed, &backups.key, &about, true).unwrap();
         let name = format!("checks/server-test-{}.nbk", Uuid::new_v4());
         let http = reqwest::Client::new();
         let bytes = upload(&http, &backups, &name, &packed).await.unwrap();
@@ -1601,7 +1622,7 @@ mod tests {
             at: time::now(),
             kind: Kind::Whole,
         };
-        pack(&source, &packed, &key, &about).unwrap();
+        pack(&source, &packed, &key, &about, true).unwrap();
         // The name only has the seconds, and has to be enough.
         let stored = Stored::read(&about.name(), 1).unwrap();
         assert!(check(&packed, &key, &stored.about(about.database)).unwrap() > 0);
@@ -1645,27 +1666,12 @@ mod tests {
     fn a_backup_from_before_can_still_be_read() {
         let (source, work) = (folder("old-source"), folder("old-work"));
         fs::write(source.join("RULES"), b"kept").unwrap();
-        let (key, nonce, packed) = ([7; 32], [3; NONCE], work.join("old.nbk"));
-        let mut file = MAGIC_BEFORE.to_vec();
-        file.extend(nonce);
-        let mut archive = tar::Builder::new(GzEncoder::new(
-            Sealing {
-                encryptor: Some(EncryptorBE32::from_aead(
-                    XChaCha20Poly1305::new(&key.into()),
-                    (&nonce).into(),
-                )),
-                bound: Vec::new(),
-                buffer: Vec::new(),
-                out: file,
-            },
-            Compression::default(),
-        ));
-        archive.append_dir_all(".", &source).unwrap();
-        let sealing = archive.into_inner().unwrap().finish().unwrap();
-        fs::write(&packed, sealing.finish().unwrap()).unwrap();
+        let (key, packed) = ([7; 32], work.join("old.nbk"));
         let about = Stored::read("2026-12-15T03-00-00Z", 1)
             .unwrap()
             .about(Uuid::new_v4());
+        pack(&source, &packed, &key, &about, false).unwrap();
+        assert!(fs::read(&packed).unwrap().starts_with(MAGIC_BEFORE));
         assert_eq!(check(&packed, &key, &about).unwrap(), 4);
         unpack(&packed, &work.join("back"), &key, &about).unwrap();
         assert_eq!(fs::read(work.join("back/RULES")).unwrap(), b"kept");

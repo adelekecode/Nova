@@ -452,7 +452,7 @@ test("a newer backup of another key is waited for, and no older one takes its pl
   assert.equal((await write(database, 2)).status, 200);
   await stopConsole();
   await sleep(1100);
-  const otherKey = { ...withBackups, BACKUP_KEY: randomBytes(32).toString("base64") };
+  const otherKey = { ...withBackups, TEST_BOUND_BACKUPS: "1", BACKUP_KEY: randomBytes(32).toString("base64") };
   const newest = (await byHandWith(otherKey, "backup", database.id)).trim().split(" ").at(-1);
   lose(database);
   await startConsole();
@@ -472,7 +472,9 @@ test("a newer backup of another key is waited for, and no older one takes its pl
 test("a backup under the name of another database isn't taken for its own", async () => {
   const [mine, other] = [await databaseOf("mine", 1), await databaseOf("theirs", 2)];
   await stopConsole();
-  const [backup, foreign] = [await backUp(mine), await backUp(other)];
+  await sleep(1100);
+  const bound = async ({ id }) => (await byHandWith({ TEST_BOUND_BACKUPS: "1" }, "backup", id)).trim().split(" ").at(-1);
+  const [backup, foreign] = [await bound(mine), await bound(other)];
   const name = `backups/${mine.id}/${backup}.nbk`, right = storage.files.get(name);
   storage.files.set(name, storage.files.get(`backups/${other.id}/${foreign}.nbk`));
   lose(mine);
