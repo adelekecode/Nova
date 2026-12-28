@@ -86,6 +86,9 @@ pub struct Memory {
     disk_index_bytes: usize,
     /// What segments that are written and merges take until they are done. See [`WORK_BYTES_PER_SERIES`].
     working_bytes: usize,
+    /// The most that [`Memory::start_work`] counted at once, for tests.
+    #[cfg(test)]
+    pub peak_working_bytes: usize,
     /// Segments that left memory or the disk while queries still read them, and what they take. They count until the
     /// last query lets go of them.
     lingering: Vec<(Weak<Segment>, usize)>,
@@ -422,6 +425,8 @@ impl Memory {
             disk_points: 0,
             disk_index_bytes: 0,
             working_bytes: 0,
+            #[cfg(test)]
+            peak_working_bytes: 0,
             lingering: Vec::new(),
             lingering_on_disk: Vec::new(),
             refuses_series: false,
@@ -1113,7 +1118,16 @@ impl Memory {
     pub const fn start_work(&mut self, series: usize) -> usize {
         let bytes = series.saturating_mul(WORK_BYTES_PER_SERIES);
         self.working_bytes += bytes;
+        #[cfg(test)]
+        if self.working_bytes > self.peak_working_bytes {
+            self.peak_working_bytes = self.working_bytes;
+        }
         bytes
+    }
+
+    /// Returns how many bytes are free beside all that is counted, work included.
+    pub fn free_for_work(&self) -> usize {
+        self.limits.total_bytes.saturating_sub(self.counted_bytes())
     }
 
     /// Stops counting what [`Memory::start_work`] counted.

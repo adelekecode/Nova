@@ -58,6 +58,22 @@ pub enum StorageError {
     /// The caller passed something that cannot be stored.
     #[error("invalid input: {0}")]
     InvalidInput(&'static str),
+
+    /// A segment that couldn't be read isn't tried again yet, because reading its index needs more memory than is
+    /// free. It is tried again later.
+    #[error(
+        "{} isn't read again yet: there isn't room in memory for its index, which needs about {needed} bytes while \
+         {free} are free",
+        .path.display()
+    )]
+    NoMemory {
+        /// The segment file.
+        path: PathBuf,
+        /// About how many bytes reading its index takes.
+        needed: u64,
+        /// How many bytes were free.
+        free: u64,
+    },
 }
 
 impl StorageError {
@@ -76,6 +92,7 @@ impl StorageError {
             Self::BackupExists(_) => "BACKUP_EXISTS",
             Self::BackupRunning(_) => "BACKUP_RUNNING",
             Self::InvalidInput(_) => "INVALID_INPUT",
+            Self::NoMemory { .. } => "MEMORY_LIMIT",
         }
     }
 
@@ -91,7 +108,8 @@ impl StorageError {
             | Self::MissingManifest(path)
             | Self::NoBackup(path)
             | Self::BackupExists(path)
-            | Self::BackupRunning(path) => Some(path),
+            | Self::BackupRunning(path)
+            | Self::NoMemory { path, .. } => Some(path),
             Self::InvalidInput(_) => None,
         }
     }

@@ -11,6 +11,10 @@ use std::{
 
 use crate::{InvalidMetricName, MetricName};
 
+mod text;
+
+pub use text::{Keep, SeriesText, ShareKeys, StoredText};
+
 /// Maximum number of labels on one series.
 pub const MAX_LABELS: usize = MAX_STORED_LABELS;
 /// The label that stands for the metric name in Prometheus, so new points can't have it. Databases from before
