@@ -1585,3 +1585,58 @@ fn a_rule_finds_an_old_point_that_is_only_on_disk() {
     assert!(looks_for_old_points(&engine, "b"));
     model.check(&engine, "b", MINUTE, "with old points on disk");
 }
+
+/// A round while the clock is ahead takes the rollup for complete until a time that is still to come. A point that a clock
+/// a day behind then takes has expired once the clock is right again, but it counted when it was written, so its value
+/// stays after the points are gone.
+#[test]
+fn a_value_stays_that_came_by_a_clock_that_was_ahead_and_then_behind() {
+    let directory = tempdir().unwrap();
+    // Points that expired stay on the disk for an hour of time that passes, so none goes while the clock is ahead.
+    let setup = Setup {
+        retention: "3h",
+        delay: Duration::from_secs(3_600),
+        ..Setup::default()
+    };
+    let mut engine = setup.open(directory.path());
+    with_a_last_period(&setup, &engine);
+    setup.clock.advance(HOUR);
+    settle(&setup, &engine);
+    let mut expected = vec![(START - HOUR, 1.0), (START, 6.0)];
+    check_last_period(&engine, &expected, "stored");
+    setup.clock.jump(2 * DAY);
+    roll(&engine);
+    drop(engine);
+    engine = setup.open(directory.path());
+    check_last_period(&engine, &expected, "opened with the clock ahead");
+    setup.clock.jump(-2 * DAY);
+    for series in ["a", "cpu"] {
+        engine
+            .delete_series(key(series), START + MINUTE, START + MINUTE)
+            .unwrap();
+    }
+    expected[1] = (START, 2.0);
+    settle(&setup, &engine);
+    check_last_period(&engine, &expected, "calculated again after a deletion");
+
+    setup.clock.jump(-DAY);
+    for series in ["a", "cpu"] {
+        write_values(&engine, series, [(START - DAY + 5, 16.0)]);
+    }
+    expected.insert(0, (START - DAY, 16.0));
+    check_last_period(&engine, &expected, "written with the clock behind");
+    settle(&setup, &engine);
+    setup.clock.jump(DAY);
+    check_last_period(&engine, &expected, "with the clock right again");
+    settle(&setup, &engine);
+    check_last_period(&engine, &expected, "after a round");
+
+    setup.clock.advance(6 * HOUR);
+    let batch = ["a", "cpu"].map(|series| (key(series), Point::new(NEWER.0, NEWER.1)));
+    engine.write_batch(batch.to_vec()).unwrap();
+    expected.push(NEWER);
+    let_points_go_or_wait_a_day(&engine, &expected, Some(&setup));
+    drop(engine);
+    engine = setup.open(directory.path());
+    check_last_period(&engine, &expected, "opened again");
+}

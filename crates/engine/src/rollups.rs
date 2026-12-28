@@ -23,7 +23,7 @@ use std::{
     },
 };
 
-pub use needs::{Frozen, Needs, Notes, divisions};
+pub use needs::{Frozen, Lacking, Needs, Notes, divisions};
 use nova_index::{IndexError, IndexLimits, Matcher, Patterns};
 use nova_storage::{DeletedValues, RollupProgress, SegmentStore, StoredRollup, rules_path};
 pub use nova_storage::{RollupFunctions, RollupOutput};
@@ -1118,5 +1118,7 @@ fn name_in_use(name: &str) -> EngineError {
     ))
 }
 
+#[cfg(test)]
+mod clock_tests;
 #[cfg(test)]
 mod tests;

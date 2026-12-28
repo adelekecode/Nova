@@ -2344,7 +2344,7 @@ impl Shared {
                 for WalRecord { series, point } in records {
                     let mut memory = self.write_memory();
                     match memory.index.get_or_create(&series) {
-                        Ok(id) => memory.insert([(id, point)]),
+                        Ok(id) => memory.insert([(id, point)], None),
                         Err(error) => index_error = Some(error),
                     }
                     // Within the limit, as writes are, but nothing is refused. Counting takes a little time, so
@@ -2538,6 +2538,7 @@ impl Shared {
         created: Vec<SeriesId>,
     ) -> Result<bool, EngineError> {
         let appended = self.append(log, frames);
+        let arrived = self.arrival_time();
         let mut memory = self.write_memory();
         memory.finish_storing();
         if let Err(error) = appended {
@@ -2554,7 +2555,7 @@ impl Shared {
         }
         let points: usize = accepted.iter().map(Vec::len).sum();
         self.metrics.points_written.add(points as u64);
-        memory.insert(accepted.into_iter().flatten());
+        memory.insert(accepted.into_iter().flatten(), arrived);
         if !created.is_empty() {
             memory.warn_of_series();
         }

@@ -265,7 +265,10 @@ For **deleting** points of a series that a rollup selects, four conditions are a
    points stay on disk for up to two days longer, since the next round has to come first as well.
 3. **Nothing that could still be on its way.** The time is calculated from the complete time of the rule, if that
    is earlier than the clock. A point that was within the limit when it arrived is therefore in the rollup before
-   anything of its period is deleted.
+   anything of its period is deleted. The complete time alone says that only while the clock never goes back. So
+   segments also note the earliest time that the clock had when one of their points arrived, and it counts as well for
+   each segment that the rule isn't done with. After a restart, or if that time is still to come, nobody knows when
+   the points arrived. Then their own timestamps count.
 4. **No period that waits** to be calculated again after a [deletion](#deleting-points).
 
 Since segments are done soon after their periods end, points that are a week old practically never wait. They do
@@ -483,6 +486,7 @@ two places, so what is on either side can be merged.
 | A block of points is damaged | Periods that need it are skipped and keep the value that they had. This is logged and counted. All others go on. Queries for these points fail anyway |
 | A damaged segment is repaired | What is done stays done, so the values still include the points that were lost. Only if another point of such a period arrives late, its values are calculated from what is left |
 | The clock jumps ahead | Reads don't go beyond the newest point. Periods can become visible before they are complete only if timestamps are ahead too. Nothing is deleted early, as in RFC 0008 |
+| The clock is set back | Rounds go on by the new time at once. Points that arrive from then on are in the rollup before anything of their period is deleted, even if the complete time is still to come |
 | `RULES` is damaged | The server doesn't start, as before |
 | The server was off for a month | Points from the logs are first put into the rollups, also if they expired meanwhile, and then deleted |
 
