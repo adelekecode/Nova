@@ -132,8 +132,13 @@ pub async fn create(
     let name = check_name(&new.name)?;
     let url = check_url(new.kind, &new.url)?;
     let secret = secret::random()?;
-    let client = app.postgres.get().await?;
-    let row = client
+    let mut client = app.postgres.get().await?;
+    let transaction = client.transaction().await?;
+    // Counting only works if the same person can't add another at the same time.
+    transaction
+        .execute("SELECT 1 FROM users WHERE id = $1 FOR UPDATE", &[&user.id])
+        .await?;
+    let row = transaction
         .query_opt(
             "INSERT INTO channels (user_id, kind, name, url, secret)
              SELECT $1::uuid, $2::text, $3::text, $4::text, $5::text
@@ -156,6 +161,7 @@ pub async fn create(
                 format!("An account has {MOST} channels at most."),
             )
         })?;
+    transaction.commit().await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "id": row.get::<_, Uuid>(0) })),
@@ -432,18 +438,24 @@ async fn pinned(url: &Url) -> Result<reqwest::Client, String> {
     if found.is_empty() || !found.iter().all(|address| is_public(address.ip())) {
         return Err(format!("{host} isn't on the public internet"));
     }
+    only_to(&host, &found).map_err(|error| error.to_string())
+}
+
+/// A client that connects to these addresses for this host, whatever its name has become since they were looked up. It
+/// doesn't go on to where an answer points, and not through a proxy, which would look the name up again.
+fn only_to(host: &str, addresses: &[SocketAddr]) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("nova-console")
         .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &found)
+        .no_proxy()
+        .resolve_to_addrs(host, addresses)
         .build()
-        .map_err(|error| error.to_string())
 }
 
 fn is_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
+            let [a, b, c, _] = ip.octets();
             !(ip.is_private()
                 || ip.is_loopback()
                 || ip.is_link_local()
@@ -453,18 +465,23 @@ fn is_public(ip: IpAddr) -> bool {
                 || a == 0
                 || a >= 224
                 // Shared addresses of providers, such as 100.64.0.0/10.
-                || (a == 100 && (64..128).contains(&b)))
+                || (a == 100 && (64..128).contains(&b))
+                // For protocols, and for measuring networks.
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 198 && (18..20).contains(&b)))
         }
         IpAddr::V6(ip) => {
             if let Some(v4) = ip.to_ipv4_mapped() {
                 return is_public(IpAddr::V4(v4));
             }
-            let first = ip.segments()[0];
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+            // Only 2000::/3 is given out for the internet. In it are ranges for examples and tests, and two whose
+            // addresses contain an IPv4 address: Teredo in 2001::/23, and 6to4.
+            let [first, second, ..] = ip.segments();
+            (first & 0xe000) == 0x2000
+                && !(first == 0x2001 && second < 0x0200)
+                && !(first == 0x2001 && second == 0x0db8)
+                && first != 0x2002
+                && !(first == 0x3fff && second < 0x1000)
         }
     }
 }
@@ -549,6 +566,55 @@ pub fn iso(ms: i64) -> String {
 mod tests {
     use super::*;
 
+    /// Answers one request with this, and returns its first line.
+    async fn serve(answer: String) -> (SocketAddr, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = vec![0; 4096];
+            let length = stream.read(&mut asked).await.unwrap();
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let asked = String::from_utf8_lossy(&asked[..length]).into_owned();
+            asked.lines().next().unwrap_or_default().to_owned()
+        });
+        (address, served)
+    }
+
+    #[tokio::test]
+    async fn a_webhook_only_goes_to_the_addresses_that_were_checked() {
+        let (other, reached) = serve(String::new()).await;
+        for host in ["hook.invalid", "hook.invalid."] {
+            let answer = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{other}/\r\ncontent-length: 0\r\n\r\n"
+            );
+            let (checked, served) = serve(answer).await;
+            // Nobody else knows this name, so a second look at it would find nothing.
+            let client = only_to(host, &[checked]).unwrap();
+            let url = format!("http://{host}:{}/alert", checked.port());
+            let answer = client.post(url).body("{}").send().await.unwrap();
+            assert_eq!(answer.status(), 307);
+            assert_eq!(answer.remote_addr(), Some(checked));
+            assert_eq!(served.await.unwrap(), "POST /alert HTTP/1.1");
+        }
+        assert!(!reached.is_finished());
+        reached.abort();
+    }
+
+    #[tokio::test]
+    async fn a_name_of_this_machine_is_refused() {
+        for url in [
+            "https://localhost/",
+            "https://127.0.0.1/",
+            "https://[::1]/",
+            "https://2130706433/",
+        ] {
+            let refused = pinned(&Url::parse(url).unwrap()).await;
+            assert!(refused.is_err(), "{url}");
+        }
+    }
+
     #[test]
     fn only_public_addresses_are_reached() {
         for private in [
@@ -562,10 +628,29 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:10.0.0.1",
+            "192.0.0.8",
+            "198.19.0.1",
+            "ff02::1",
+            "fec0::1",
+            // These contain an IPv4 address.
+            "::10.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+            "2002:a00:1::1",
+            "2001:0:a00:1::1",
+            "2001:db8::1",
         ] {
             assert!(!is_public(private.parse().unwrap()), "{private}");
         }
-        for public in ["1.1.1.1", "8.8.8.8", "2606:4700::1111"] {
+        for public in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "192.0.1.1",
+            "198.17.0.1",
+            "2606:4700::1111",
+            "2001:4860:4860::8888",
+            "2a00:1450::1",
+        ] {
             assert!(is_public(public.parse().unwrap()), "{public}");
         }
     }

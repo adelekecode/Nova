@@ -40,6 +40,8 @@ const STEP: Duration = Duration::from_millis(250);
 const MAX_POINTS: usize = 1000;
 /// The names of the series in one message, which has them for each point.
 const MAX_NAME_BYTES: usize = 512 * 1024;
+/// The website only listens.
+const MAX_RECEIVED_BYTES: usize = 1024;
 /// Companies between here and the browser end connections that are quiet for longer.
 const QUIET: Duration = Duration::from_secs(20);
 /// Then the website connects again, which checks again whether somebody is signed in.
@@ -93,7 +95,10 @@ pub async fn watch(
     }
     // Without the instance itself, so that this ends by itself when the database stops.
     let arrivals = instance.live.0.subscribe();
-    Ok(upgrade.on_upgrade(move |socket| pass_on(socket, arrivals, wanted.metric)))
+    Ok(upgrade
+        .max_message_size(MAX_RECEIVED_BYTES)
+        .max_frame_size(MAX_RECEIVED_BYTES)
+        .on_upgrade(move |socket| pass_on(socket, arrivals, wanted.metric)))
 }
 
 async fn pass_on(
