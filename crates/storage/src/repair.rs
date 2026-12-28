@@ -11,14 +11,18 @@ use std::{
     ops::RangeInclusive,
     path::{Path, PathBuf},
     sync::Arc,
+    thread,
+    time::Duration,
 };
 
 use nova_types::{Point, SeriesKey};
 
 use crate::{
     BlockFault, BlockStats, Covered, DamagedBlock, Gap, GapFault, OpenFiles, RequiredFiles,
-    Segment, SegmentBlock, SegmentStore, StorageError, files, load_gaps, repeats_blocks,
-    segment::Columns, store, store_gaps, verify_segment,
+    Segment, SegmentBlock, SegmentStore, StorageError, damaged, files, load_gaps, repeats_blocks,
+    segment::Columns,
+    segment_copy::{PAUSES, UNREAD_SEGMENTS},
+    store, store_gaps, verify_segment,
 };
 
 /// Most points in [`EarlierValues::first`].
@@ -205,18 +209,49 @@ pub fn check_segments(
     keep_from: impl Fn(&SeriesKey) -> i64,
     deleted: DeletedPoints,
 ) -> Result<Vec<CheckedSegment>, StorageError> {
+    check_segments_with(directory, keep_from, deleted, |_| ())
+}
+
+/// Does what [`check_segments`] does. A block that the disk can't read is read again after pauses, as a copy for a
+/// backup does, and only one that it never reads is lost. Before that, `reading_again` gets the path of its segment,
+/// once for each segment, so that whoever waits can be told why it takes longer.
+///
+/// # Errors
+///
+/// Returns the same errors as [`check_segments`].
+pub fn check_segments_with(
+    directory: &Path,
+    keep_from: impl Fn(&SeriesKey) -> i64,
+    deleted: DeletedPoints,
+    mut reading_again: impl FnMut(&Path),
+) -> Result<Vec<CheckedSegment>, StorageError> {
     let live = live_segments(directory)?;
     let opened: Vec<_> = live
         .iter()
         .map(|live| live.segment.as_ref().ok().cloned())
         .collect();
     let mut files = OpenFiles::default();
+    let mut unread_segments = 0;
     let check = |(position, live): (usize, LiveSegment)| {
         let result = match &opened[position] {
             Some(segment) => {
                 let older: Vec<_> = opened[..position].iter().flatten().collect();
                 let newer: Vec<_> = opened[position + 1..].iter().flatten().collect();
-                check_segment(segment, &older, &newer, &keep_from, deleted, &mut files)
+                let mut again = ReadAgain {
+                    pauses: if unread_segments >= UNREAD_SEGMENTS {
+                        damaged::AT_START
+                    } else {
+                        PAUSES
+                    },
+                    is_told: false,
+                    has_unread: false,
+                    told: &mut reading_again,
+                };
+                let checked = check_segment(
+                    segment, &older, &newer, &keep_from, deleted, &mut files, &mut again,
+                );
+                unread_segments += u32::from(again.has_unread);
+                checked
             }
             None => live.segment.map(|_| SegmentCheck::default()),
         };
@@ -228,13 +263,25 @@ pub fn check_segments(
     Ok(live.into_iter().enumerate().map(check).collect())
 }
 
-fn check_segment<'a>(
+/// How a check reads again a block of a segment that the disk can't read.
+struct ReadAgain<'t, T> {
+    /// The pauses before each read again. Once a block never read, the others are read again only once, at once.
+    pauses: &'static [Duration],
+    /// Whether `told` was called.
+    is_told: bool,
+    /// Whether a block never read.
+    has_unread: bool,
+    told: &'t mut T,
+}
+
+fn check_segment<'a, T: FnMut(&Path)>(
     segment: &'a Segment,
     older: &[&'a Arc<Segment>],
     newer: &[&'a Arc<Segment>],
     keep_from: impl Fn(&SeriesKey) -> i64,
     deleted: DeletedPoints,
     files: &mut OpenFiles<'a>,
+    again: &mut ReadAgain<'_, T>,
 ) -> Result<SegmentCheck, StorageError> {
     let mut check = SegmentCheck {
         index_from_copy: segment.uses_index_copy(),
@@ -244,7 +291,7 @@ fn check_segment<'a>(
         for block in series.blocks(i64::MIN, i64::MAX) {
             check.blocks += 1;
             let stats = block.stats();
-            let damage = match read_intact(&block, files) {
+            let damage = match read_intact_again(&block, files, again) {
                 Ok(((timestamps, _), damage)) => {
                     let points = timestamps.len() as u64;
                     check.points += points;
@@ -293,6 +340,33 @@ fn read_intact<'a>(
         },
         Err(error) => Err(error),
     }
+}
+
+/// Reads a block as [`read_intact`] does, and again after each pause while the disk can't read it.
+fn read_intact_again<'a, T: FnMut(&Path)>(
+    block: &SegmentBlock<'a>,
+    files: &mut OpenFiles<'a>,
+    again: &mut ReadAgain<'_, T>,
+) -> Result<(Columns, Option<DamagedBlock>), StorageError> {
+    let mut read = read_intact(block, files);
+    for pause in again.pauses {
+        if !matches!(&read, Err(StorageError::Io { source, .. }) if is_unreadable(source)) {
+            return read;
+        }
+        let path = block.segment().path();
+        if !again.is_told {
+            again.is_told = true;
+            (again.told)(path);
+        }
+        thread::sleep(*pause);
+        damaged::forget_cache(files.get(block.segment())?, Some(&block.file_range()));
+        read = read_intact(block, files);
+    }
+    if matches!(&read, Err(StorageError::Io { source, .. }) if is_unreadable(source)) {
+        again.has_unread = true;
+        again.pauses = damaged::AT_START;
+    }
+    read
 }
 
 /// Returns what is wrong with a block that can't be read, or the error if its points may not be lost.

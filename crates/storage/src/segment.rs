@@ -766,7 +766,7 @@ pub struct OpenFiles<'a> {
 
 impl<'a> OpenFiles<'a> {
     /// Returns the file of a segment, closing another one if too many are open.
-    fn get(&mut self, segment: &'a Segment) -> Result<&File, StorageError> {
+    pub(crate) fn get(&mut self, segment: &'a Segment) -> Result<&File, StorageError> {
         let position = self.position(segment)?;
         Ok(&self.files[position].1)
     }

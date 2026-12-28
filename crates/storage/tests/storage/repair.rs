@@ -891,7 +891,8 @@ mod read_faults {
     use std::{fs, ops::Range, path::Path};
 
     use nova_storage::{
-        BlockFault, GapFault, Segment, SegmentStore, StorageError, load_gaps,
+        BlockFault, DeletedPoints, GapFault, Segment, SegmentStore, StorageError,
+        check_segments_with, load_gaps,
         read_faults::{Failing, fail_reads},
     };
 
@@ -915,6 +916,69 @@ mod read_faults {
         matches!(error, StorageError::Io { path, source } if path == file && source.raw_os_error() == Some(5))
     }
 
+    /// A block that the disk can't read once, as over a loose cable, is read again, so the check finds nothing lost and
+    /// a repair leaves out nothing. Whoever waits is told that it is read again, once for the segment.
+    #[test]
+    fn a_block_that_fails_to_read_once_is_read_again_before_it_counts_as_lost() {
+        let directory = store(&[layout::segment(NEWEST, &sample(), &SMALLEST)]);
+        let directory = directory.path();
+        let segment = path(directory, 1);
+        let fault = fail_reads(&segment, first_block(&segment), Failing::Once);
+        let mut told = Vec::new();
+        let checked = check_segments_with(
+            directory,
+            |_| i64::MIN,
+            DeletedPoints::NONE,
+            |path| {
+                told.push(path.to_owned());
+            },
+        )
+        .unwrap();
+        assert_eq!(fault.failed(), 1);
+        assert_eq!(told, [segment]);
+        let found = checked[0].result.as_ref().unwrap();
+        assert!(found.lost.is_empty(), "{:?}", found.lost);
+        assert!(!found.is_damaged());
+    }
+
+    /// After three segments with a block that the disk never read, blocks of others are read again only once, at once.
+    #[test]
+    fn a_check_of_a_dying_disk_reads_again_only_once_after_three_segments() {
+        // Of other series, so that nothing reads a block of another segment for the earlier values of a lost one.
+        let segments: Vec<_> = (0..5)
+            .map(|number| {
+                let series = vec![(
+                    key(&format!("disk{number}"), &[]),
+                    vec![points(&[(1000, 1.0), (2000, 2.0)])],
+                )];
+                layout::segment(NEWEST, &series, &SMALLEST)
+            })
+            .collect();
+        let directory = store(&segments);
+        let directory = directory.path();
+        let faults: Vec<_> = (1..=5)
+            .map(|number| {
+                let segment = path(directory, number);
+                fail_reads(&segment, first_block(&segment), Failing::Always)
+            })
+            .collect();
+        let mut told = 0;
+        let checked =
+            check_segments_with(directory, |_| i64::MIN, DeletedPoints::NONE, |_| told += 1)
+                .unwrap();
+        let lost: Vec<_> = checked
+            .iter()
+            .map(|found| found.result.as_ref().unwrap().lost.len())
+            .collect();
+        assert_eq!(lost, [1; 5]);
+        let reads: Vec<_> = faults
+            .iter()
+            .map(nova_storage::read_faults::ReadFault::failed)
+            .collect();
+        assert_eq!(reads, [4, 4, 4, 2, 2]);
+        assert_eq!(told, 5);
+    }
+
     /// A block whose sector is gone is lost as unreadable, not as damaged, and a repair leaves out only that block and
     /// notes it so.
     #[test]
@@ -932,7 +996,8 @@ mod read_faults {
         );
         let series = lost[0].damage.series.clone();
         assert_eq!(repair(directory, checked).unwrap().len(), 1);
-        assert!(fault.failed() >= 1);
+        // The first read, and one after each of the pauses that tests have.
+        assert_eq!(fault.failed(), 4);
         let (_, notes) = load_gaps(directory).unwrap();
         let faults: Vec<_> = notes
             .iter()
