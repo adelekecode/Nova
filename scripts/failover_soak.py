@@ -28,6 +28,11 @@ The checks:
 - The term rises only as far as the fault explains: an election that fails again and again raises it each time.
 - After a fault of the primary that lasts longer than a takeover, a write is confirmed by another server in less than
   7 seconds. The table shows how long each takeover took.
+- A metric with a retention of `--retention` has two series and a rollup, and short ranges of it about as old as the
+  retention are deleted now and then, on the primary of the moment, as in the long pair of `upgrade_soak.py`. At the
+  end, the rollup on every server with data has the sum and the count of each period, as the confirmed points give them
+  less those that a deletion took, also once they have expired. A takeover is when a server calculates values for the
+  first time from what it got as a replica.
 
 A run during which the machine slept fails, since a server that sleeps keeps none of the times that the checks expect.
 The logs stay in `--work`; the end of the output counts their warnings and errors by message, and how often a server
@@ -37,6 +42,7 @@ notices: the run must fail. It needs Python 3.9.
 
 import argparse
 import collections
+import contextlib
 import pathlib
 import random
 import shutil
@@ -53,6 +59,9 @@ import partition  # noqa: E402
 import upgrade_soak  # noqa: E402
 from partition import Failure  # noqa: E402
 
+# What the checks of either script raise.
+FAILURES = (Failure, upgrade_soak.Failure)
+
 # A primary confirms writes only while the voters confirmed its lease in the last 4 seconds.
 LEASE_SECONDS = 4.0
 # The faults, with how often each comes, relatively.
@@ -68,10 +77,31 @@ FAULTS = {
     "kill the new primary after its election": 1,
     "restart all three": 0.5,
 }
-BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet"]
+# Points per second to each series of the metric with a retention, at most.
+RATE = 200
+# Refusals that a client sees from a server that isn't the primary, or while there is none, and of a deletion that cuts
+# a period whose points are partly gone already.
+EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "NOT_PRIMARY", "NO_MAJORITY", "WITNESS",
+                     "SHUTTING_DOWN", "ROLLUP_FROZEN"}
+BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut"]
 
 
 class Server(partition.Server):
+    def settings(self):
+        # Points move to disk and expire soon, so that expired points leave the segments while the run goes on.
+        return (super().settings() + f"expiry_delay_ms = {upgrade_soak.EXPIRY_DELAY_MS}\n"
+                f"max_segment_age_ms = {upgrade_soak.SEGMENT_AGE_MS}\n")
+
+    def reader(self):
+        """The same server as the upgrade soak sees one, to write, delete and read the rollup."""
+        reader = upgrade_soak.Server.__new__(upgrade_soak.Server)
+        host, port = self.address.rsplit(":", 1)
+        reader.name, reader.address, reader.data = f"voter {self.voter}", (host, int(port)), self.data
+        reader.connection = upgrade_soak.Connection(reader.address)
+        # It has no address for /status.
+        reader.rollup_status = lambda name=None: "not shown, since this soak runs no /status"
+        return reader
+
     def kill(self):
         if self.process and self.process.poll() is None:
             self.process.send_signal(signal.SIGKILL)
@@ -88,6 +118,80 @@ class Server(partition.Server):
             # A paused process ends only once it goes on.
             self.process.send_signal(signal.SIGCONT)
         super().stop()
+
+
+class Rollups:
+    """The metric with a retention of the upgrade soak's long pair, with its two series, its rollup, and deletions of
+    ranges about as old as the retention, written to and deleted on the primary of the moment. A takeover is when a
+    server calculates values for the first time, from what it got as a replica."""
+
+    check_expiring_rollup = upgrade_soak.Pair.check_expiring_rollup
+
+    def __init__(self, soak):
+        self.soak = soak
+        self.options = argparse.Namespace(rate=RATE, break_check=soak.options.break_check,
+                                          retention=soak.options.retention)
+        self.random = random.Random(soak.random.random())
+        self.name = "the metric with a retention"
+        self.readers = [server.reader() for server in soak.servers]
+        self.current = 0
+        self.writer = self.deleter = None
+        self.thread = threading.Thread(target=self.follow, daemon=True)
+
+    @property
+    def primary(self):
+        return self.readers[self.current]
+
+    def rollup_servers(self):
+        return [self.readers[self.current]] + [
+            self.readers[voter] for voter in self.soak.data_voters() if voter != self.current
+        ]
+
+    def start(self, primary):
+        self.current = primary
+        reader = self.readers[primary]
+        upgrade_soak.ok(reader.ask(f"RETENTION SET upgrade.expiring {self.options.retention}"), "RETENTION SET")
+        upgrade_soak.ok(reader.ask(f"ROLLUP SET upgrade.expiring EVERY {upgrade_soak.ROLLUP_MS // 1000}s OF SUM,COUNT "
+                                   f"AS {upgrade_soak.EXPIRING_ROLLUP}"), "ROLLUP SET")
+        self.writer = upgrade_soak.Writer(reader, self.options)
+        self.writer.start()
+        self.deleter = upgrade_soak.Deleter(self)
+        self.deleter.start()
+        self.thread.start()
+
+    def follow(self):
+        """Points the writer and the deleter at the primary of the moment."""
+        while not self.soak.stopping.wait(0.2):
+            primary = self.soak.primary()
+            if primary is not None and primary != self.current:
+                self.current = primary
+                self.writer.primary = self.readers[primary]
+
+    def stop(self):
+        if self.deleter:
+            self.deleter.stop()
+        if self.writer:
+            self.writer.stop()
+
+    def check(self, primary):
+        """Once one primary confirms writes and the others follow it, its rollup and theirs have the values that the
+        confirmed points give, less what the deletions took."""
+        self.stop()
+        self.current = primary
+        for reader in self.readers:
+            # A server that started again since has closed the connection that stays open.
+            reader.connection.close()
+        unexpected = {reason: count for reason, count in (self.writer.refusals + self.deleter.refusals).items()
+                      if reason not in EXPECTED_REFUSALS}
+        if unexpected:
+            raise Failure(f"writes or deletions were refused for reasons that aren't expected: {unexpected}")
+        named = {}
+        for voter in self.soak.data_voters():
+            named.update(self.readers[voter].set_aside(self.soak.options.nova_server))
+        confirmed = self.writer.confirmed[upgrade_soak.EXPIRING]
+        if not confirmed.timestamps:
+            raise Failure("no point of the metric with a retention was confirmed")
+        self.check_expiring_rollup(named, confirmed.timestamps[0], confirmed.timestamps[-1])
 
 
 class Soak(partition.Cluster):
@@ -108,6 +212,7 @@ class Soak(partition.Cluster):
         self.releases = partition.Releases(self.servers, self.stopping)
         self.rows = []
         self.gap = upgrade_soak.clock_gap()
+        self.rollups = Rollups(self)
 
     def term(self):
         """The highest term that a voter answers with."""
@@ -229,7 +334,7 @@ class Soak(partition.Cluster):
             since = time.monotonic()
             try:
                 self.wait(f"{title}: the primary confirms writes", 5, lambda: self.confirmed_by(before, since))
-            except Failure as error:
+            except FAILURES as error:
                 self.fail(str(error))
             if self.term() != term:
                 self.fail(f"{title}: the term changed from {term} to {self.term()}")
@@ -257,7 +362,7 @@ class Soak(partition.Cluster):
         elif self.options.break_check == "slow":
             kinds, weights = ["pause the primary past its lease"], [1]
         try:
-            self.settle("the start")
+            self.rollups.start(self.settle("the start"))
             end = time.monotonic() + self.options.minutes * 60
             number = 0
             while not self.failures and (number == 0 or time.monotonic() < end):
@@ -266,11 +371,14 @@ class Soak(partition.Cluster):
                 time.sleep(self.options.gap_seconds)
             primary, settled = self.settle("the end"), True
             time.sleep(2)
-        except Failure as error:
+            self.rollups.check(primary)
+        except FAILURES as error:
             self.fail(str(error))
             primary = self.primary()
         finally:
             self.stopping.set()
+            with contextlib.suppress(*FAILURES):
+                self.rollups.stop()
             for writer in self.writers:
                 writer.thread.join(10)
         writes = [writer.snapshot() for writer in self.writers]
@@ -338,6 +446,7 @@ def main():
     parser.add_argument("--work", type=pathlib.Path, help="an empty directory for the data and the logs")
     parser.add_argument("--no-witness", action="store_true", help="three servers with data instead of two and a witness")
     parser.add_argument("--seed", type=int, default=None, help="for the faults, to repeat a run")
+    parser.add_argument("--retention", default="30s", help="of the metric with a rollup and deletions")
     parser.add_argument("--break", dest="break_check", choices=BREAKS,
                         help="break one check on purpose, to see that the run fails")
     options = parser.parse_args()
@@ -353,7 +462,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         soak.run()
-    except Failure as error:
+    except FAILURES as error:
         soak.fail(str(error))
     finally:
         soak.stop()
