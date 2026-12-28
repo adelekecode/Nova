@@ -40,7 +40,7 @@ export type AdminDatabase = {
   id: string; name: string; owner: string; plan: Plan; created_at: number; state: State;
   failed_since: number | null; reason: string | null;
   damaged_since: number | null; kept_backup: number | null; kept_problem: string | null; kept_problem_since: number | null;
-  lost_at: number | null; restored_from: number | null; points: number; queries: number;
+  lost_at: number | null; restored_from: number | null; newer_backup: number | null; points: number; queries: number;
   disk_bytes: number | null; memory_bytes: number | null;
 };
 export type Person = {

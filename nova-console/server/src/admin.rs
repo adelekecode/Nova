@@ -519,7 +519,8 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
                     (extract(epoch FROM good_backup_at) * 1000)::bigint, kept_problem,
                     (extract(epoch FROM kept_problem_since) * 1000)::bigint,
                     (extract(epoch FROM lost_at) * 1000)::bigint,
-                    (extract(epoch FROM restored_from) * 1000)::bigint
+                    (extract(epoch FROM restored_from) * 1000)::bigint,
+                    (extract(epoch FROM newer_backup_at) * 1000)::bigint
              FROM databases JOIN users ON users.id = user_id ORDER BY databases.created_at DESC LIMIT $1",
             &[&ROWS],
         )
@@ -557,6 +558,7 @@ pub async fn databases(State(app): State<Arc<App>>, _: Admin) -> ApiResult<Json<
             "lost_at": at(9),
             // Somebody can have put a backup there by hand, without any loss.
             "restored_from": at(9).and_then(|_| at(10)),
+            "newer_backup": at(9).and_then(|_| at(11)),
             "points": points.get(&id).copied().unwrap_or(0.0),
             "queries": queries.get(&id).copied().unwrap_or(0.0),
             "disk_bytes": sizes.disk.get(&id),

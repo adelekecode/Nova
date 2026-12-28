@@ -148,6 +148,8 @@ when it is. Those of a database that didn't start come last, after all others. P
 - If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.
 - If the storage refuses the server, or no backup can be read, a setting is wrong. The log says so. Correct it, and start
   the server again.
+- If the storage lists a backup but never sends it, or not with its size, the server asks for an hour and then takes the
+  one before it. The console says to the owner, and the admin site to you, that there is a newer one.
 - If the newest backup was made with another `BACKUP_KEY`, the server doesn't take an older one, which would lack points.
   Put the key back, or restore an older one by hand, as below.
 - A database that ever had a backup never starts empty by itself. If the storage says that it has none, or if the

@@ -188,6 +188,40 @@ test("a damaged backup is left out for the one before it", async () => {
   assert.deepEqual(await valuesIn(database), [1]);
   assert.match(log, new RegExp(`can't be read.*${newest}`));
   assert.match(log, new RegExp(`restored from its backup.*${older}`));
+  assert.ok((await about(database)).loss.newer_backup > (await about(database)).loss.restored_from);
+});
+
+test("a backup that never arrives as it is listed is waited for, and then the one before it is taken", async () => {
+  const databases = [await databaseOf("not-there", 1), await databaseOf("too-short", 2)];
+  await stopConsole();
+  const older = [], newest = [];
+  for (const database of databases) older.push(await backUp(database));
+  for (const database of databases) newest.push(await backUp(database));
+  const names = databases.map(({ id }, index) => `backups/${id}/${newest[index]}.nbk`);
+  storage.lacking.add(names[0]);
+  storage.short.add(names[1]);
+  lose(...databases);
+  const patience = 7000, startedAt = Date.now();
+  await startConsole({ ...withBackups, TEST_PATIENCE_MS: `${patience}` });
+  for (const database of databases) {
+    cookie = database.cookie;
+    assert.match(await until("a problem", async () => (await about(database)).problem), /keeps asking for about an hour, and then takes the one before it/);
+    assert.ok(!existsSync(folderOf(database)));
+  }
+  const timeOf = (name) => Date.parse(name.replace(/T(\d\d)-(\d\d)-/, "T$1:$2:"));
+  for (const [index, database] of databases.entries()) {
+    cookie = database.cookie;
+    await running(database);
+    assert.ok(Date.now() - startedAt >= patience);
+    assert.deepEqual(await valuesIn(database), [index + 1]);
+    // Its owner and the admin learn which one it was, and that there is a newer one.
+    const { restored_from, newer_backup } = (await about(database)).loss;
+    assert.deepEqual([restored_from, newer_backup], [older, newest].map((names) => timeOf(names[index])));
+    const inAdmin = (await admin("databases")).databases.find(({ id }) => id === database.id);
+    assert.deepEqual([inAdmin.restored_from, inAdmin.newer_backup], [restored_from, newer_backup]);
+  }
+  storage.lacking.clear();
+  storage.short.clear();
 });
 
 test("a backup that arrives damaged is asked for again before an older one is taken", async () => {

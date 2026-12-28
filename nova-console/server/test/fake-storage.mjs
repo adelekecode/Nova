@@ -26,13 +26,13 @@ function isSigned(request, url, secret) {
 }
 
 /**
- * `files` can be changed. As many as `spoiled` says arrive with one wrong bit. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
+ * `files` can be changed. Those in `lacking` are listed and not there, and those in `short` arrive without their end. As many as `spoiled` says arrive with one wrong bit. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
  * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time. It is "lacking" if it lists files and
  * then doesn't have them, "cut" if its lists end in the middle, "forgetful" if it accepts files and doesn't keep them,
  * and "page" if it sends a page of something else instead of a file, and says that all is well.
  */
 export async function fakeStorage(port, secret, bucket) {
-  const storage = { files: new Map(), mode: "normal", spoiled: 0, asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
+  const storage = { files: new Map(), mode: "normal", lacking: new Set(), short: new Set(), spoiled: 0, asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
   const stored = new Map();
   const deleteOld = () => {
     for (const [name, at] of stored) if (Date.now() - at > storage.keepMs) stored.delete(name), storage.files.delete(name);
@@ -81,8 +81,9 @@ export async function fakeStorage(port, secret, bucket) {
       const list = `<?xml version="1.0"?><ListBucketResult><IsTruncated>${shown.length < names.length}</IsTruncated>${entries.join("")}</ListBucketResult>`;
       return answer.end(storage.mode === "cut" ? list.slice(0, 70) : list);
     }
-    const file = storage.mode === "lacking" ? undefined : storage.files.get(name);
+    let file = storage.mode === "lacking" || storage.lacking.has(name) ? undefined : storage.files.get(name);
     if (!file) return fail(answer, 404, "NoSuchKey");
+    if (storage.short.has(name)) file = file.subarray(0, -1);
     if (storage.mode === "page") return answer.end("<html>Try again later</html>");
     if (storage.spoiled > 0) {
       storage.spoiled--;

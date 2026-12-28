@@ -3,7 +3,8 @@
 //! Postgres knows every database, also after its folder is gone, as it is when a server without a volume is replaced.
 //! Starting such a database would make a new and empty one. So it doesn't start: the newest backup that can be read
 //! takes the place of its folder first. One that never had a backup starts empty, and its owner is told so. If there was
-//! one, and the storage says that there is none, it waits: only its owner can decide to start without it.
+//! one, and the storage says that there is none, it waits: only its owner can decide to start without it. It also waits
+//! for a backup that the storage lists but doesn't send as listed, for an hour. Then the one before it is taken.
 //!
 //! Until the last step, a restore only touches the folder `.backups`, which every start empties. The last step gives
 //! the finished folder its name, so a server that ends in between finds the database missing again, and starts over.
@@ -46,6 +47,9 @@ const TOLD_AGAIN: Duration = Duration::from_secs(86_400);
 const LOOKS_EVERY: Duration = Duration::from_secs(10);
 /// Between attempts that read whole backups each time.
 const COSTLY_PAUSE: Duration = Duration::from_secs(3600);
+/// How long a backup is asked for that the storage lists, but doesn't have, or sends with another size. Most troubles
+/// of a storage are over by then, and an older backup lacks points for good.
+const PATIENCE: Duration = Duration::from_secs(3600);
 
 /// What is in the way of a backup.
 #[derive(Debug)]
@@ -54,6 +58,8 @@ enum Problem {
     Refused(String),
     /// The storage contradicts itself.
     Wrong(String),
+    /// It lists a backup that it doesn't send as listed. After a while, an older one is taken.
+    Doubtful(String),
     /// The storage has no backup, but there was one. That can be the wrong storage, so nothing starts empty for it.
     Gone,
     /// There was a backup, but no storage is set.
@@ -82,6 +88,11 @@ impl Problem {
             Self::Wrong(_) => {
                 "The storage with its backups gives wrong answers at the moment. The console keeps trying, and the \
                  database starts as soon as its backup is back."
+            }
+            Self::Doubtful(_) => {
+                "The storage with its backups gives wrong answers at the moment: it lists a backup, but doesn't send it \
+                 as it was stored. The console keeps asking for about an hour, and then takes the one before it, if \
+                 there is one. That can lack the newest points."
             }
             Self::Gone => {
                 "The storage says that it has no backup of this database, although there was one. The console keeps \
@@ -126,7 +137,7 @@ impl std::fmt::Display for Problem {
                 f,
                 "the storage refuses the console, so the BACKUP_ settings have to be corrected: {text}"
             ),
-            Self::Wrong(text) => f.write_str(text),
+            Self::Wrong(text) | Self::Doubtful(text) => f.write_str(text),
             Self::Gone => f.write_str(
                 "the storage has no backup of it, although there was one: BACKUP_URL or BACKUP_BUCKET may name another \
                  storage",
@@ -323,8 +334,24 @@ impl Waits {
     }
 }
 
+/// Since when each backup, by its name, didn't arrive as the storage lists it.
+type Doubts = BTreeMap<String, Instant>;
+
+/// `PATIENCE`, which tests can shorten. A program that is built for use can't.
+fn patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var("TEST_PATIENCE_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    PATIENCE
+}
+
 async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore, waits: &Waits) {
     let mut usual = FIRST_PAUSE;
+    let mut doubts = Doubts::new();
     loop {
         let result = {
             // Only while it works, so that those that wait don't keep others from their turn.
@@ -333,7 +360,7 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore, 
                 waits.all().remove(&id);
                 return;
             }
-            restore_or_empty(app, id, is_kept).await
+            restore_or_empty(app, id, is_kept, &mut doubts).await
         };
         let Err(problem) = result else { break };
         let obstacle = Obstacle {
@@ -383,7 +410,12 @@ async fn start_if_wanted(app: &App, id: Uuid) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Problem> {
+async fn restore_or_empty(
+    app: &App,
+    id: Uuid,
+    is_kept: bool,
+    doubts: &mut Doubts,
+) -> Result<(), Problem> {
     // Somebody has put a backup there by hand meanwhile.
     let folder = app.instances.root().join(id.to_string());
     if tokio::fs::try_exists(&folder).await.unwrap_or(false) {
@@ -406,7 +438,7 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         return Ok(());
     };
     let staging = Staging::new(app.instances.root(), id);
-    let result = match newest_readable(app, backups, id, &staging).await {
+    let result = match newest_readable(app, backups, id, &staging, doubts).await {
         Ok(None) => match had_backup(app, id).await {
             Ok(true) => Err(Problem::Gone),
             Ok(false) => Ok(None),
@@ -415,11 +447,11 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         result => result,
     };
     let settled = match result {
-        Ok(Some(stored)) => {
-            let settled = settle_restored(app, id, &stored, &staging.unpacked).await;
+        Ok(Some(found)) => {
+            let settled = settle_restored(app, id, &found, &staging.unpacked).await;
             if matches!(settled, Ok(true)) {
                 app.activity.tell(id, None, Event::Restored);
-                let from = &stored.name;
+                let from = &found.stored.name;
                 if is_kept {
                     warn!(database = %id, %from, "a database was lost, and restored from its backup");
                 } else {
@@ -487,20 +519,28 @@ impl Staging {
     }
 }
 
+/// The backup that was unpacked, and the time of a newer one that couldn't be read, if there was one.
+struct Found {
+    stored: Stored,
+    newer: Option<i64>,
+}
+
 /// Unpacks the newest backup that can be read into `staging`. Returns `None` if there isn't any backup.
 async fn newest_readable(
     app: &App,
     backups: &Backups,
     id: Uuid,
     staging: &Staging,
-) -> Result<Option<Stored>, Problem> {
+    doubts: &mut Doubts,
+) -> Result<Option<Found>, Problem> {
     let http = &app.http;
     let all = backup::list(http, backups, id).await.map_err(of_storage)?;
     // The bucket can delete them all while this one waits, and then it still must not start empty.
     if let Some(newest) = all.first() {
         backup::note_known(app, id, newest.at).await?;
     }
-    let mut unreadable = 0;
+    let count = all.len();
+    let (mut newer, mut is_damaged, mut doubt) = (None, false, None);
     for stored in all {
         staging.clear().await;
         let mut fetched = fetch(http, backups, id, &stored, staging).await?;
@@ -510,24 +550,33 @@ async fn newest_readable(
             fetched = fetch(http, backups, id, &stored, staging).await?;
         }
         match fetched {
-            Fetched::Whole => return Ok(Some(stored)),
+            Fetched::Whole => {
+                let newer = newer.filter(|at| *at > stored.at);
+                return Ok(Some(Found { stored, newer }));
+            }
             // If the rules of the bucket deleted it since it was listed, the next list doesn't have it.
-            Fetched::Missing => {
-                let name = &stored.name;
-                let text = format!(
-                    "the storage lists the backup {name}, but says that it doesn't have it"
-                );
-                return Err(Problem::Wrong(text));
+            Fetched::Unlike(reason) => {
+                let name = stored.name.clone();
+                let since = doubts.entry(name).or_insert_with(Instant::now);
+                if since.elapsed() < patience() {
+                    return Err(Problem::Doubtful(reason));
+                }
+                newer = newer.max(Some(stored.at));
+                warn!(database = %id, backup = stored.name, reason, "the storage never sent a backup as it lists it, so the one before it is tried");
+                doubt = Some(reason);
             }
             Fetched::Damaged(error) => {
-                unreadable += 1;
+                is_damaged = true;
+                newer = newer.max(Some(stored.at));
                 warn!(database = %id, backup = stored.name, error = format!("{error:#}"), "a backup can't be read, so the one before it is tried");
             }
         }
     }
-    match unreadable {
-        0 => Ok(None),
-        count => Err(Problem::Unreadable(count)),
+    match doubt {
+        _ if is_damaged => Err(Problem::Unreadable(count)),
+        // All of them can still arrive once the storage answers rightly, so it is asked as often as before.
+        Some(reason) => Err(Problem::Wrong(reason)),
+        None => Ok(None),
     }
 }
 
@@ -541,7 +590,8 @@ fn of_storage(trouble: Trouble) -> Problem {
 
 enum Fetched {
     Whole,
-    Missing,
+    /// The storage lists it, but doesn't have it, or sends something else. That says nothing about the backup.
+    Unlike(String),
     Damaged(anyhow::Error),
 }
 
@@ -558,15 +608,19 @@ async fn fetch(
     let name = Backups::name(id, &stored.name);
     match backup::download(http, backups, &name, &staging.packed).await? {
         Ok(bytes) if bytes == stored.bytes => {}
-        // Whatever came isn't the backup, so that says nothing about the backup.
         Ok(bytes) => {
             let (name, expected) = (&stored.name, stored.bytes);
             let text = format!(
                 "the storage sent {bytes} bytes for the backup {name}, which has {expected}"
             );
-            return Err(Problem::Wrong(text));
+            return Ok(Fetched::Unlike(text));
         }
-        Err(Trouble::Missing) => return Ok(Fetched::Missing),
+        Err(Trouble::Missing) => {
+            let name = &stored.name;
+            let text =
+                format!("the storage lists the backup {name}, but says that it doesn't have it");
+            return Ok(Fetched::Unlike(text));
+        }
         Err(trouble) => return Err(of_storage(trouble)),
     }
     // It is on the disk now, so the free space is without it.
@@ -627,13 +681,13 @@ fn sync(folder: &Path) -> anyhow::Result<()> {
 async fn settle_restored(
     app: &App,
     id: Uuid,
-    stored: &Stored,
+    found: &Found,
     unpacked: &Path,
 ) -> Result<bool, Problem> {
     let settled = app.instances.settle(id, async |folder| {
         // Before the folder is there. If the server ends in between, the database is still missing, and this is
         // written again.
-        if !record(app, id, Some(stored.at)).await? {
+        if !record(app, id, Some(found.stored.at), found.newer).await? {
             return Ok(false);
         }
         let (from, to, root) = (
@@ -657,7 +711,7 @@ async fn settle_restored(
 /// Lets a lost database start without its data. Returns whether that was still wanted.
 pub async fn settle_empty(app: &App, id: Uuid) -> anyhow::Result<bool> {
     let settled = app.instances.settle(id, async |folder| {
-        if !record(app, id, None).await? {
+        if !record(app, id, None, None).await? {
             return Ok(false);
         }
         // Also for one that is stopped, or it would be missing again with the next start.
@@ -668,12 +722,21 @@ pub async fn settle_empty(app: &App, id: Uuid) -> anyhow::Result<bool> {
 }
 
 /// Notes in Postgres what happened, for the owner. Returns false if the database was deleted.
-async fn record(app: &App, id: Uuid, restored_from: Option<i64>) -> anyhow::Result<bool> {
+async fn record(
+    app: &App,
+    id: Uuid,
+    restored_from: Option<i64>,
+    newer: Option<i64>,
+) -> anyhow::Result<bool> {
     let client = app.postgres.get().await?;
     let query = "UPDATE databases SET lost_at = now(), is_loss_seen = false,
-                        restored_from = to_timestamp($2::bigint / 1000.0)
+                        restored_from = to_timestamp($2::bigint / 1000.0),
+                        newer_backup_at = to_timestamp($3::bigint / 1000.0)
                  WHERE id = $1";
-    Ok(client.execute(query, &[&id, &restored_from]).await? > 0)
+    let changed = client
+        .execute(query, &[&id, &restored_from, &newer])
+        .await?;
+    Ok(changed > 0)
 }
 
 /// `nova-console restore <database> <backup>`: puts a backup in place of a database. The console has to be stopped,
@@ -723,7 +786,10 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
     let fetched = fetch(&http, backups, id, &stored, &staging).await;
     match fetched {
         Ok(Fetched::Whole) => {}
-        Ok(Fetched::Missing) => bail!("the storage doesn't have this backup"),
+        Ok(Fetched::Unlike(reason)) => {
+            staging.clear().await;
+            bail!("{reason}");
+        }
         Ok(Fetched::Damaged(error)) => {
             staging.clear().await;
             return Err(error);
@@ -751,7 +817,8 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         let postgres =
             db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
         let query =
-            "UPDATE databases SET restored_from = to_timestamp($2::bigint / 1000.0) WHERE id = $1";
+            "UPDATE databases SET restored_from = to_timestamp($2::bigint / 1000.0), newer_backup_at = NULL
+             WHERE id = $1";
         postgres.get().await?.execute(query, &[&id, &at]).await?;
         anyhow::Ok(())
     };

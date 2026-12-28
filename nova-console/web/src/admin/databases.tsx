@@ -24,14 +24,14 @@ const columns: Column<AdminDatabase>[] = [
 ];
 
 /** What is wrong with a database although it may run, and which backup can be restored. */
-function faultsOf({ state, failed_since, reason, damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from }: AdminDatabase) {
+function faultsOf({ state, failed_since, reason, damaged_since, kept_backup, kept_problem, kept_problem_since, lost_at, restored_from, newer_backup }: AdminDatabase) {
   if (state !== "failed" && [failed_since, reason, damaged_since, kept_backup, kept_problem, lost_at].every((fault) => fault === null)) return null;
   return (
     <>
       {(failed_since !== null || reason) && <Fault tone="danger">Not working{failed_since !== null && ` since ${moment(failed_since)}`}. {reason && <span className="font-mono text-[12px]">{reason}</span>}</Fault>}
       {damaged_since !== null && <Fault>Damaged, noticed on {moment(damaged_since)}. {kept_backup === null && kept_problem === null && "There is no good backup of it."}</Fault>}
       {kept_problem !== null && <Fault>Since {moment(kept_problem_since!)}, its last good backup can't be looked after: <span className="font-mono text-[12px]">{kept_problem}</span></Fault>}
-      {lost_at !== null && <Fault>Lost its files on {moment(lost_at)}. {restored_from === null ? "It started empty." : `Restored from the backup of ${moment(restored_from)}.`}</Fault>}
+      {lost_at !== null && <Fault>Lost its files on {moment(lost_at)}. {restored_from === null ? "It started empty." : `Restored from the backup of ${moment(restored_from)}.`}{newer_backup !== null && ` The newer one of ${moment(newer_backup)} couldn't be read.`}</Fault>}
       {kept_backup !== null && <p className="pl-5.5 text-muted">The last good backup is of {moment(kept_backup)}.</p>}
     </>
   );
