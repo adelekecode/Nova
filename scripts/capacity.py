@@ -434,6 +434,26 @@ def segment_sizes(data):
     return [path.stat().st_size for path in directory.glob("*.seg")]
 
 
+def segment_entries(data):
+    """The series in all segments of a data directory, each counted once for every segment that has it: what a start
+    looks up. Each segment's header has its count. None if a segment can't be read or has another format."""
+    directory = pathlib.Path(data) / "segments" if data else None
+    if directory is None or not directory.is_dir():
+        return None
+    entries = 0
+    for path in directory.glob("*.seg"):
+        try:
+            with open(path, "rb") as file:
+                header = file.read(88)
+        except OSError:
+            return None
+        # The magic and the version, then the fields up to the count of series at byte 76.
+        if len(header) < 88 or header[:4] != b"NVSG" or int.from_bytes(header[4:8], "little") != 2:
+            return None
+        entries += int.from_bytes(header[76:80], "little")
+    return entries
+
+
 def quiet_cores(rows):
     """The cores used between samples, at the tenth percentile: the cost while no segment is written or merged."""
     cores = []
@@ -567,9 +587,13 @@ def report(options, sampler, nova, phases):
         int(settle[-1]["segments"]) if settle and settle[-1]["segments"] is not None else None)
     each = START_MICROSECONDS.get(series, max(START_MICROSECONDS.values()))
     expected = series * segments * each * 1e-6 if segments else None
+    # A segment needn't have every series, so the series that all segments have together are what a start looks up.
+    # They are shown, so that the limit can be fitted to them later; until then it stays as it is.
+    entries = phases.get("settle", {}).get("segment_entries")
+    looked_up = f"; the segments have {entries:,} series together" if entries else ""
     add("Start after a clean stop, until it takes connections",
         f"{start:.2f} s, {start / (series * segments) * 1e6:.2f} µs for each series in each of {segments} segments"
-        if start is not None and segments else f"{start:.2f} s" if start is not None else "-",
+        f"{looked_up}" if start is not None and segments else f"{start:.2f} s" if start is not None else "-",
         f"1.1 to 1.9 µs for each series in each segment; measured {each:.2f} µs, so for {series:,} series in "
         f"{segments} segments at most {expected * START_MARGIN:.2f} s" if expected else "1.1 to 1.9 µs for each series in each segment",
         judge(start, None, expected * START_MARGIN) if expected else "shown")
@@ -718,7 +742,7 @@ def main():
         if not settle(sampler, options):
             failed = f"the run didn't settle within {options.settle_limit_seconds:g} seconds"
         sampler.fast = False
-        phases["settle"] = {"segment_sizes": segment_sizes(nova.data)}
+        phases["settle"] = {"segment_sizes": segment_sizes(nova.data), "segment_entries": segment_entries(nova.data)}
         sampler.stop()
         sampler.phase = "restart"
         nova.stop()
