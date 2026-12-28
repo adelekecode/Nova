@@ -40,24 +40,30 @@ impl RecordFile {
         Self { path, max_bytes }
     }
 
-    /// Adds a line, and returns once it is on the disk.
+    /// Adds lines, and returns once they are on the disk. All that fit in the file share one synchronization.
     ///
     /// The file is opened each time, which such rare commands can afford. So it can be moved away while the server runs,
     /// and its disk can come back.
-    pub fn add(&self, line: &str) -> io::Result<()> {
-        let (mut file, mut is_new) = self.open()?;
+    pub fn add(&self, lines: &[String]) -> Added {
+        // Before anything is written, only the first one has failed. The file may be back for the next.
+        self.try_to_add(lines)
+            .unwrap_or_else(|error| Added::failed(1, error))
+    }
+
+    fn try_to_add(&self, lines: &[String]) -> io::Result<Added> {
+        let mut file = self.open()?;
         let mut length = file.metadata()?.len();
         // One more for the end of a line that was cut off.
-        let bytes = line.len() as u64 + 2;
+        let bytes = lines.first().map_or(0, String::len) as u64 + 2;
         if length > 0 && length + bytes > self.max_bytes {
             drop(file);
             fs::rename(&self.path, self.earlier())?;
             nova_engine::durable::step(&self.path);
             self.sync_directory()?;
-            (file, is_new) = self.open()?;
+            file = self.open()?;
             length = file.metadata()?.len();
         }
-        let mut text = String::with_capacity(line.len() + 2);
+        let mut text = String::new();
         if length > 0 {
             let mut last = [0];
             file.read_exact_at(&mut last, length - 1)?;
@@ -65,22 +71,30 @@ impl RecordFile {
                 text.push('\n');
             }
         }
-        text.push_str(line);
-        text.push('\n');
-        if let Err(error) = file.write_all(text.as_bytes()) {
-            // A part of a line helps nobody. If it stays, the next line begins after it.
-            let _ = file.set_len(length);
-            return Err(error);
+        // Where each line ends in the text.
+        let mut ends = Vec::new();
+        for line in lines {
+            let bytes = (text.len() + line.len() + 1) as u64;
+            if !ends.is_empty() && length + bytes > self.max_bytes {
+                break;
+            }
+            text.push_str(line);
+            text.push('\n');
+            ends.push(text.len());
         }
-        nova_engine::durable::file(&file)?;
-        if is_new {
-            self.sync_directory()?;
+        let (written, error) = append(&file, length, &text, &ends, |part| (&file).write(part));
+        if written > 0
+            && let Err(error) = nova_engine::durable::file(&file)
+        {
+            // Nobody knows which of them are on the disk, so they aren't written again.
+            return Ok(Added::failed(written, error));
         }
-        Ok(())
+        let failure = error.map(|error| (1, error));
+        Ok(Added { written, failure })
     }
 
-    /// Opens the file, and returns whether it is a new one.
-    fn open(&self) -> io::Result<(File, bool)> {
+    /// Opens the file. If it is a new one, its name is on the disk before anything is in it.
+    fn open(&self) -> io::Result<File> {
         // Whoever can write to the directory could otherwise lead Nova to any other file with a link, or make it wait
         // forever with a pipe.
         let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
@@ -90,16 +104,18 @@ impl RecordFile {
             .append(true)
             .mode(0o600)
             .custom_flags(flags.bits().cast_signed());
-        let (file, is_new) = match options.clone().create_new(true).open(&self.path) {
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                (options.open(&self.path)?, false)
+        let file = match options.clone().create_new(true).open(&self.path) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => options.open(&self.path)?,
+            created => {
+                let created = created?;
+                self.sync_directory()?;
+                created
             }
-            created => (created?, true),
         };
         if !file.metadata()?.is_file() {
             return Err(io::Error::other("it isn't a normal file"));
         }
-        Ok((file, is_new))
+        Ok(file)
     }
 
     /// Returns where the lines go that were there before the file was full.
@@ -112,6 +128,64 @@ impl RecordFile {
     fn sync_directory(&self) -> io::Result<()> {
         nova_engine::durable::parent(&self.path)
     }
+}
+
+/// What became of lines, beginning with the first. Those after them weren't tried.
+#[derive(Debug)]
+pub struct Added {
+    /// How many are on the disk.
+    written: usize,
+    /// How many after those aren't, and why.
+    failure: Option<(usize, io::Error)>,
+}
+
+impl Added {
+    #[cfg(test)]
+    pub const fn all(lines: &[String]) -> Self {
+        Self {
+            written: lines.len(),
+            failure: None,
+        }
+    }
+
+    const fn failed(lines: usize, error: io::Error) -> Self {
+        Self {
+            written: 0,
+            failure: Some((lines, error)),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.written + self.failure.as_ref().map_or(0, |(lines, _)| *lines)
+    }
+}
+
+/// Writes lines, which end at `ends` in the text, to the end of a file with a length. Returns how many are in it whole,
+/// and why the next one isn't.
+fn append(
+    file: &File,
+    length: u64,
+    text: &str,
+    ends: &[usize],
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> (usize, Option<io::Error>) {
+    let mut done = 0;
+    let error = loop {
+        match write(&text.as_bytes()[done..]) {
+            Ok(0) => break ErrorKind::WriteZero.into(),
+            Ok(bytes) => done += bytes,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => break error,
+        }
+        if done == text.len() {
+            return (ends.len(), None);
+        }
+    };
+    let whole = ends.partition_point(|end| *end <= done);
+    let end = whole.checked_sub(1).map_or(0, |last| ends[last]);
+    // A part of a line helps nobody. If it stays, the next line begins after it.
+    let _ = file.set_len(length + end as u64);
+    (whole, Some(error))
 }
 
 impl AuditSettings {
@@ -169,22 +243,22 @@ impl State {
             .is_some_and(|since| since.elapsed() >= PATIENCE)
     }
 
-    /// Notes how the oldest one ended. Returns how many lines the file lacks if this is the first one after them.
-    fn finish(&mut self, bytes: usize, result: &io::Result<()>) -> Option<u64> {
-        self.waiting.pop_front();
-        self.waiting_bytes -= bytes;
-        match result {
-            Ok(()) => {
-                let missing = std::mem::take(&mut self.missing);
-                self.failure.take().map(|_| missing)
-            }
-            Err(error) => {
-                // Opening the file at the start is no line.
-                self.missing += u64::from(bytes > 0);
-                self.failure = Some(error.to_string());
-                None
-            }
+    /// Notes how the oldest ones ended, or without any, opening the file. Returns how many lines the file lacks if these
+    /// are the first ones after them.
+    fn finish(&mut self, lines: &[String], added: &Added) -> Option<u64> {
+        let count = self.waiting.len().min(lines.len().max(1));
+        self.waiting.drain(..count);
+        self.waiting_bytes -= lines.iter().map(String::len).sum::<usize>();
+        let mut lacked = None;
+        if added.written > 0 || added.failure.is_none() {
+            let missing = std::mem::take(&mut self.missing);
+            lacked = self.failure.take().map(|_| missing);
         }
+        if let Some((failed, error)) = &added.failure {
+            self.missing += *failed as u64;
+            self.failure = Some(error.to_string());
+        }
+        lacked
     }
 }
 
@@ -192,17 +266,25 @@ impl Writer {
     /// Starts the thread. Nobody waits for it when the server stops, since its disk may never answer.
     pub fn start(file: RecordFile) -> Self {
         let path = file.path.clone();
-        Self::start_with(path, move |line| match line {
-            // This finds out early whether the file can be written at all.
-            None => file.open().map(|_| ()),
-            Some(line) => file.add(line),
+        Self::start_with(path, move |lines| {
+            if !lines.is_empty() {
+                return file.add(lines);
+            }
+            // This finds out early whether the file can be written at all. An earlier server may have ended before the
+            // name of the file was on the disk.
+            let opened = file.open().and_then(|_| file.sync_directory());
+            Added {
+                written: 0,
+                failure: opened.err().map(|error| (0, error)),
+            }
         })
     }
 
-    /// Does the same with something else that writes lines, which is first called without one.
+    /// Does the same with something else that writes at least the first of some lines, or says why it can't. It is first
+    /// called without any.
     pub(super) fn start_with(
         path: PathBuf,
-        mut write: impl FnMut(Option<&str>) -> io::Result<()> + Send + 'static,
+        mut write: impl FnMut(&[String]) -> Added + Send + 'static,
     ) -> Self {
         let (lines, receiver) = mpsc::channel::<(String, oneshot::Sender<()>)>();
         let state = Arc::new(Mutex::new(State {
@@ -210,26 +292,39 @@ impl Writer {
             ..State::default()
         }));
         let (shared, shown) = (Arc::clone(&state), path.clone());
-        let mut carry_out = move |line: Option<&str>| {
-            let result = write(line);
+        // Returns how many lines are done with.
+        let mut carry_out = move |lines: &[String]| {
+            let added = write(lines);
+            let count = added.count().min(lines.len());
             // The log may be slow, so it is written after the lock.
-            let missing = lock(&shared).finish(line.map_or(0, str::len), &result);
-            if let Err(error) = &result {
-                warn!(path = %shown.display(), %error, "can't write the record of commands to audit_file");
-            } else if let Some(missing) = missing {
+            let missing = lock(&shared).finish(&lines[..count], &added);
+            if let Some(missing) = missing {
                 warn!(path = %shown.display(), missing, "audit_file can be written again, and lacks some entries");
             }
+            if let Some((lines, error)) = &added.failure {
+                warn!(path = %shown.display(), lines, %error, "can't write the record of commands to audit_file");
+            }
+            count
         };
         let work = move || {
-            carry_out(None);
-            for (line, written) in receiver {
-                carry_out(Some(&line));
-                let _ = written.send(());
+            carry_out(&[]);
+            while let Ok(first) = receiver.recv() {
+                // While a disk synchronizes one line, others arrive. They take at most `MAX_WAITING_BYTES`.
+                let (lines, written): (Vec<_>, Vec<_>) =
+                    std::iter::once(first).chain(receiver.try_iter()).unzip();
+                let (mut lines, mut written) = (&lines[..], written.into_iter());
+                while !lines.is_empty() {
+                    let count = carry_out(lines);
+                    lines = &lines[count..];
+                    for written in written.by_ref().take(count) {
+                        let _ = written.send(());
+                    }
+                }
             }
         };
         let thread = thread::Builder::new().name("nova-audit".to_owned());
         if let Err(error) = thread.spawn(work) {
-            let _ = lock(&state).finish(0, &Err(error));
+            let _ = lock(&state).finish(&[], &Added::failed(0, error));
         }
         Self { lines, state, path }
     }
@@ -339,7 +434,7 @@ pub fn record_offline(settings: &AuditSettings, command: impl fmt::Display, has_
     };
     Line::from(&entry).log();
     if let Some(file) = settings.file()
-        && let Err(error) = file.add(&to_json(&entry))
+        && let Some((_, error)) = file.add(&[to_json(&entry)]).failure
     {
         warn!(path = %file.path.display(), %error, "can't write the record of commands to audit_file");
     }

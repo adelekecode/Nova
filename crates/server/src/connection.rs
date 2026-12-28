@@ -2433,11 +2433,11 @@ mod tests {
         let engine = Arc::new(Engine::open(directory.path()).unwrap());
         let (go_on, blocked) = std::sync::mpsc::channel();
         let mut monitor = Monitor::default();
-        monitor.audit = Arc::new(Audit::with_writer(move |line| {
-            if line.is_some() {
+        monitor.audit = Arc::new(Audit::with_writer(move |lines| {
+            if !lines.is_empty() {
                 let _ = blocked.recv();
             }
-            Ok(())
+            admin::Added::all(lines)
         }));
         let monitor = Arc::new(monitor);
         let limits = ServerLimits::default();
