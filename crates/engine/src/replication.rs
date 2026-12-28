@@ -19,6 +19,7 @@ use crate::{
     ActiveLog, Engine, EngineError, Origin, PreparedWrite, Shared,
     commands::{Command, Record},
     last_change::LastChange,
+    logged::Logged,
     logs,
     rollups::Rounds,
 };
@@ -180,11 +181,13 @@ fn count_writes(path: &Path) -> Result<u64, WalError> {
     Ok(writes)
 }
 
-/// Returns where the stream ends according to the newest log of it before `before`, if any.
+/// Returns where the stream ends according to the newest log of it before `before`, if any. Only logs that `logged` lacks
+/// are read whole.
 fn end_of_earlier_logs(
     directory: &Path,
     stream: [u8; 16],
     before: u64,
+    logged: &Logged,
 ) -> Result<Option<u64>, EngineError> {
     let numbers = logs::all_numbers(directory).map_err(WalError::from)?;
     for number in numbers.into_iter().rev().filter(|&number| number < before) {
@@ -194,7 +197,11 @@ fn end_of_earlier_logs(
         if let Ok(Some(position)) = Wal::read_position(&path)
             && position.stream == stream
         {
-            return Ok(Some(position.position + count_writes(&path)?));
+            let changes = match logged.get(&number) {
+                Some(notes) => notes.changes,
+                None => count_writes(&path)?,
+            };
+            return Ok(Some(position.position + changes));
         }
     }
     Ok(None)
@@ -333,9 +340,13 @@ impl Shared {
     /// Finds out where the log that takes writes is in the stream when the engine opens. If it doesn't say, or belongs to
     /// another term, a new log begins, or before the next write if it can't now. A command at the end of the last log that
     /// the files lack is carried out first.
-    pub fn start_positions(&self, options: Option<ReplicationOptions>) -> Result<(), EngineError> {
+    pub fn start_positions(
+        &self,
+        options: Option<ReplicationOptions>,
+        logged: &Logged,
+    ) -> Result<(), EngineError> {
         // Before a new term can start a new log, which would hide the last command.
-        self.finish_last_command()?;
+        self.finish_last_command(logged)?;
         let Some(options) = options else {
             return Ok(());
         };
@@ -348,7 +359,8 @@ impl Shared {
         log.term = options.term;
         if let Some(at) = at {
             log.position = Some(at.position);
-            (log.changes, log.last_change) = self.note_logged_rounds(log.number, options.stream)?;
+            (log.changes, log.last_change) =
+                self.note_logged_rounds(log.number, options.stream, logged)?;
             if at.term_number == options.term.0 && at.term_id == options.term.1 {
                 self.note_end(&log);
                 self.note_opened(&log);
@@ -356,7 +368,7 @@ impl Shared {
                 return Ok(());
             }
         } else {
-            let end = end_of_earlier_logs(&self.directory, options.stream, log.number)?;
+            let end = end_of_earlier_logs(&self.directory, options.stream, log.number, logged)?;
             log.position = Some(end.unwrap_or(options.start));
             log.changes = 0;
         }
@@ -406,7 +418,7 @@ impl Engine {
                 return Err(WalError::Corrupt("replication has begun already").into());
             }
         }
-        self.shared.start_positions(Some(options))
+        self.shared.start_positions(Some(options), &Logged::new())
     }
 
     /// Returns how many changes the stream has, as far as this engine wrote them, or `None` without replication.

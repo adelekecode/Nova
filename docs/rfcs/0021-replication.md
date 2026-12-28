@@ -115,6 +115,11 @@ version 2, so nothing changes for them.
 So the position of every change follows from its place in the log, and ordinary writes don't get any longer. A log
 belongs to exactly one term. When a term begins, so does a log.
 
+A start needs the number of changes in the last log, its last command, and the records of [finished
+rounds](0019-rollups.md#on-a-replica) in all logs that it replays. It notes them while it reads the points, so each log is
+read once. Only one that was damaged, or that ends with an interrupted write, is read again for them, after the start has
+dealt with that.
+
 **Marks don't count as changes.** Since 2026-12-15, a salted log notes after each synchronization how far it was
 synchronized, with the time (`FA FF`). Each server writes its own marks, and they are never sent. They give the primary
 the [mark for what may be sent](#what-may-be-sent) after a restart, and the time in the log for the [open

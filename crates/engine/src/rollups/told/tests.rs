@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    fs, io,
+    fs,
+    io::{self, Write as _},
     path::Path,
     sync::{
         Arc,
@@ -22,6 +23,8 @@ use crate::{
     checkpoint::{Stage, tests::is_long},
     commands::Command,
     copies::install_copy,
+    logged::READ_AGAIN,
+    logs,
     replication::tests::changes_after,
     retention::tests::{DAY, HOUR, START, Setup, key, key_selector, let_it_run, wait_until},
     rollups::{
@@ -332,6 +335,50 @@ fn a_replica_knows_after_a_restart_and_goes_on_as_a_primary() {
     check_name(&pair.replica, "cpu:1m", MINUTE, "after its own round");
     let now_done = points_done(&pair.replica);
     assert!(now_done >= done - 1, "{now_done} of {done}");
+}
+
+/// Every start in the tests compares what it noted with what the log has. This checks that it relies on that, and
+/// reads the log again if something was wrong with it.
+#[test]
+fn a_start_reads_a_log_again_only_if_it_was_damaged() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        segment_points: 10,
+        ..forever()
+    };
+    let engine = setup.open_replicated(directory.path());
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    for hour in 0..5 {
+        for minute in 0..4 {
+            let time = START + hour * HOUR + minute * MINUTE;
+            write_values(&engine, "cpu", [(time, 1.0), (time + 1, 2.0)]);
+        }
+        settle(&setup, &engine);
+    }
+    engine.delete_series(key("cpu"), START, START + 1).unwrap();
+    write_values(&engine, "cpu", [(START, 3.0)]);
+    let state = |engine: &Engine| {
+        let log = engine.shared.lock_log();
+        let position = log.position.map(|position| position + log.changes);
+        (log.number, position)
+    };
+    let before = state(&engine);
+    assert!(before.1.is_some_and(|position| position > 20));
+    drop(engine);
+
+    for is_cut in [false, true, false] {
+        if is_cut {
+            // As a write that was interrupted leaves it.
+            let path = logs::path(directory.path(), before.0);
+            let mut log = fs::OpenOptions::new().append(true).open(path).unwrap();
+            log.write_all(&[1, 2, 3]).unwrap();
+        }
+        READ_AGAIN.set(0);
+        let engine = setup.open_replicated(directory.path());
+        assert_eq!(READ_AGAIN.get(), usize::from(is_cut));
+        assert_eq!(state(&engine), before, "{is_cut}");
+        drop(engine);
+    }
 }
 
 /// Returns how many points the segments have that the first rollup is done with.

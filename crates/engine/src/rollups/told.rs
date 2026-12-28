@@ -15,12 +15,17 @@ use std::{
     time::Duration,
 };
 
-use nova_storage::{Change, RollupProgress, Segment, WalFrame, read_changes};
+use nova_storage::{RollupProgress, Segment, WalFrame};
 use tracing::{debug, warn};
 
 use super::{RollupRule, needs::first_waiting, round::Halt};
 use crate::{
-    ActiveLog, EngineError, Shared, commands::Command, deletions::Files, last_change::Place, logs,
+    ActiveLog, EngineError, Shared,
+    commands::Command,
+    deletions::Files,
+    last_change::Place,
+    logged::{LogNotes, Logged},
+    logs,
     retention::Cutoffs,
 };
 
@@ -505,13 +510,14 @@ impl Shared {
     }
 
     /// Finds the records in the logs that a start replays, since what they said is lost otherwise until the next ones.
-    /// Returns how many changes the last log has, and where the last one is.
+    /// Returns how many changes the last log has, and where the last one is. Only logs that `logged` lacks are read.
     ///
     /// The last log must belong to a stream. In others, positions mean something else.
     pub fn note_logged_rounds(
         &self,
         last_log: u64,
         stream: [u8; 16],
+        logged: &Logged,
     ) -> Result<(u64, Option<Place>), EngineError> {
         let has_rollups = self.rules.get().rollups().has_any();
         let first = if has_rollups {
@@ -519,47 +525,37 @@ impl Shared {
         } else {
             last_log
         };
-        let (mut changes, mut last_change) = (0, None);
+        let mut last = (0, None);
         for number in first..=last_log {
-            let path = logs::path(&self.directory, number);
-            if number < last_log && !path.exists() {
-                continue;
-            }
-            let (mut position, mut rounds) = (None, Vec::new());
-            (changes, last_change) = (0, None);
-            let mut offset = 0;
-            let read = read_changes(&path, 0, u64::MAX, |after, change| {
-                match change {
-                    Change::Position(at) => {
-                        position = Some(at.position).filter(|_| at.stream == stream);
-                    }
-                    Change::Write(_) => {
-                        let command = change.command().filter(|_| has_rollups);
-                        let command = command.filter(|command| Command::is_round(command));
-                        if let Some(Ok(Command::FinishRound(round))) = command.map(Command::decode)
-                        {
-                            rounds.push((round, changes));
-                        }
-                        changes += 1;
-                        last_change = Some(Place { offset, changes: 1 });
-                    }
+            let read;
+            let notes = if let Some(notes) = logged.get(&number) {
+                notes
+            } else {
+                let path = logs::path(&self.directory, number);
+                if number < last_log && !path.exists() {
+                    continue;
                 }
-                offset = after;
-                true
-            });
-            match read {
-                Ok(_) => {}
-                // The replay has dealt with it.
-                Err(error) if number < last_log => warn!(%error, log = number, "a log has damage"),
-                Err(error) => return Err(error.into()),
-            }
-            for (round, before) in rounds {
-                if let Some(position) = position {
-                    self.note_round(&round, position + before, number);
+                let (notes, result) = LogNotes::read(&path);
+                match result {
+                    Ok(()) => {}
+                    // The replay has dealt with it.
+                    Err(error) if number < last_log => {
+                        warn!(%error, log = number, "a log has damage");
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+                read = notes;
+                &read
+            };
+            last = (notes.changes, notes.last_change);
+            let position = notes.position.filter(|at| at.stream == stream);
+            if let Some(at) = position.filter(|_| has_rollups) {
+                for (round, before) in &notes.rounds {
+                    self.note_round(round, at.position + before, number);
                 }
             }
         }
-        Ok((changes, last_change))
+        Ok(last)
     }
 
     /// Does what the records said, as far as that is possible now: records which segments the rollups are done with, and

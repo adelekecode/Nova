@@ -43,7 +43,7 @@ use format::{Format, START_BYTES, Start, recognize};
 use frames::{Frame, FrameReader, parse};
 pub use moments::{Moment, MomentsEnd, read_moments};
 pub use repair::{
-    DamagedRange, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
+    DamagedRange, Intact, IntactWrite, LogRepair, LogReport, LogStart, RepairOptions, UnclearStart,
     UnknownRecords, inspect, read_for_start, repair,
 };
 
