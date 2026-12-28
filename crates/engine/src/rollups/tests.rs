@@ -474,7 +474,8 @@ fn values_in_a_log_that_failed_count_only_once_they_are_in_segments() {
     // The log is replaced now, but its points can't move to a segment.
     *failing.lock().unwrap() = vec![Stage::SegmentBegins];
     is_refused("in segments");
-    let is_replaced = |log: &crate::ActiveLog| !log.is_suspect && log.doubted_before == log.number;
+    let is_replaced =
+        |log: &crate::ActiveLog| !log.is_suspect && (log.number, log.doubted_before) == (1, 1);
     assert!(is_replaced(&shared.lock_log()));
     is_refused("in segments");
 

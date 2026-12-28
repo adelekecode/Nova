@@ -1631,7 +1631,11 @@ fn a_synchronization_beside_writes_counts_a_failure_of_another_at_the_same_time(
         assert!(error.to_string().contains("failed"), "{error}");
         let log = engine.shared.lock_log();
         assert_eq!(log.is_suspect, !is_replaced);
-        assert_eq!(log.doubted_before == log.number, is_replaced);
+        // The first log has the number 0, which also says that no log is in doubt.
+        assert_eq!(
+            (log.number, log.doubted_before),
+            if is_replaced { (1, 1) } else { (0, 0) }
+        );
         drop(log);
         // The failure is still reported until a synchronization proves something again.
         let is_reported = engine.shared.lock_failures().sync.is_some();
