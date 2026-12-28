@@ -86,7 +86,7 @@ RATE = 200
 # a period whose points are partly gone already.
 EXPECTED_REFUSALS = {"no connection", "no answer", "READ_ONLY", "REPLACED", "NOT_PRIMARY", "NO_MAJORITY", "WITNESS",
                      "SHUTTING_DOWN", "ROLLUP_FROZEN"}
-BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut"]
+BREAKS = ["two", "lost", "follow", "terms", "slow", "lease", "quiet", "cut", "short"]
 
 
 def clock(seconds):
