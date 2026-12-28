@@ -422,12 +422,24 @@ fn parse_label_name(text: &str) -> Result<(String, &str), InvalidSeries> {
 
 /// Parses a value up to its closing quote, and returns it with the text after the quote. It knows the escapes that
 /// [`escape`] writes.
+///
+/// The value takes no more memory than its text needs, because a series keeps it for as long as it exists.
 fn parse_value(text: &str) -> Result<(String, &str), InvalidSeries> {
-    let mut value = String::new();
-    let mut characters = text.chars();
+    // Both are ASCII, so they are never a part of another character.
+    let mut bytes = text.bytes();
+    let end = bytes.position(|byte| matches!(byte, b'"' | b'\\'));
+    let (plain, rest) = text.split_at(end.ok_or(InvalidSeries::Syntax)?);
+    let mut value = plain.to_owned();
+    if let Some(rest) = rest.strip_prefix('"') {
+        return Ok((value, rest));
+    }
+    let mut characters = rest.chars();
     loop {
         match characters.next().ok_or(InvalidSeries::Syntax)? {
-            '"' => return Ok((value, characters.as_str())),
+            '"' => {
+                value.shrink_to_fit();
+                return Ok((value, characters.as_str()));
+            }
             '\\' => value.push(match characters.next().ok_or(InvalidSeries::Syntax)? {
                 escaped @ ('"' | '\\') => escaped,
                 'n' => '\n',
@@ -899,7 +911,8 @@ mod tests {
     use super::{
         InvalidLabels, InvalidSelector, InvalidSeries, LabelSet, MAX_LABELS, MAX_STORED_LABELS,
         MAX_STORED_SERIES_BYTES, MAX_WRITTEN_SERIES_BYTES, MatchKind, STORED_LABEL_BYTES, Selector,
-        SeriesKey, cut, escape, label_name, parse_label_names, shortened, write_label_names,
+        SeriesKey, cut, escape, label_name, parse_label_names, parse_value, shortened,
+        write_label_names,
     };
     use crate::{InvalidMetricName, MetricName};
 
@@ -1131,6 +1144,107 @@ mod tests {
         assert_eq!(label_name("_a.b9"), "_a.b9");
         assert_eq!(label_name("9a"), r#""9a""#);
         assert_eq!(label_name("a\nb"), r#""a\nb""#);
+    }
+
+    /// Reads a value one character after another, as a slow way to the same result.
+    fn read_slowly(text: &str) -> Option<(String, &str)> {
+        let mut value = String::new();
+        let mut rest = text.chars();
+        loop {
+            match rest.next()? {
+                '"' => return Some((value, rest.as_str())),
+                '\\' => value.push(match rest.next()? {
+                    escaped @ ('"' | '\\') => escaped,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => {
+                        let (digits, after) = rest.as_str().strip_prefix('{')?.split_once('}')?;
+                        let is_digit = |digit: char| digit.is_ascii_hexdigit();
+                        if !(1..=6).contains(&digits.len()) || !digits.chars().all(is_digit) {
+                            return None;
+                        }
+                        rest = after.chars();
+                        char::from_u32(u32::from_str_radix(digits, 16).unwrap())?
+                    }
+                    _ => return None,
+                }),
+                character => value.push(character),
+            }
+        }
+    }
+
+    #[test]
+    fn values_are_read_as_one_character_after_another_would_be() {
+        let check = |text: &str| {
+            let read = parse_value(text);
+            assert_eq!(read.clone().ok(), read_slowly(text), "{text:?}");
+            match read {
+                Ok((value, _)) => assert_eq!(value.capacity(), value.len(), "{text:?}"),
+                Err(error) => assert_eq!(error, InvalidSeries::Syntax, "{text:?}"),
+            }
+        };
+        // Every text of up to six of these.
+        let parts = ['"', '\\', 'u', '{', '1', '}', 'n', 'é'];
+        let mut texts = vec![String::new()];
+        for _ in 0..6 {
+            for text in &texts {
+                check(text);
+            }
+            let longer = texts.iter().flat_map(|text| {
+                parts.map(|part| {
+                    let mut longer = text.clone();
+                    longer.push(part);
+                    longer
+                })
+            });
+            texts = longer.collect();
+        }
+        for text in &texts {
+            check(text);
+        }
+
+        for text in [
+            r"no end",
+            r#"字é😀" and more"#,
+            r#"字\t😀\"é\\" and "more"#,
+            r"ends with a backslash\",
+            r#"\u{1b}\u{0}\u{10ffff}""#,
+            r#"\u{110000}""#,
+            r#"\u{d800}""#,
+            r#"\u{0000001}""#,
+            r#"\u{+1}""#,
+            r#"\u{1g}""#,
+            r#"\u{é}""#,
+            r#"\u{1""#,
+            r#"\u1b""#,
+            r#"\x""#,
+            r#"\é""#,
+        ] {
+            check(text);
+        }
+        for length in 1..200 {
+            check(&format!("{}\"", "x".repeat(length)));
+            check(&format!(
+                "{}\\n{}\"",
+                "x".repeat(length),
+                "é".repeat(length / 3)
+            ));
+        }
+    }
+
+    #[test]
+    fn series_that_were_read_have_no_unused_memory() {
+        let long = "x".repeat(9_000);
+        let text =
+            format!(r#"cpu{{host="web-01.lagos",path="{long}",a="\t{long}","http route"="1"}}"#);
+        let text = text.replacen(&long, &long[..2_000], 1);
+        let key: SeriesKey = text.parse().unwrap();
+        assert_eq!(key.labels.len(), 4);
+        for (name, value) in key.labels.0.iter() {
+            assert_eq!(name.capacity(), name.len(), "{name}");
+            assert_eq!(value.capacity(), value.len(), "{name}");
+        }
     }
 
     #[test]

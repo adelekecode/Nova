@@ -359,6 +359,9 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **Series that are created with the text protocol take less memory.** The value of a label could keep up to twice the
+  memory of its text for as long as the series was in use, until the next start. Now it takes what the text needs, as with
+  the other ways to write.
 - **A start reads each log only once.** It looked for the last command in a second pass over the last log, and with
   replication, it counted changes in a third one. Now it notes both while it reads the points. Only a log that was damaged,
   or that ends with an interrupted write, is read again.
