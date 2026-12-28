@@ -334,6 +334,86 @@ jobs:
             echo "The server could write in /etc"
             exit 1
           fi
+      # The guide's steps for a service in docs/OPERATIONS.md, with its own commands, so that the two can't differ. Its
+      # editors get their lines from it too: `systemctl edit --stdin` needs systemd 256, and the runner has 255.
+      - name: Back up into a directory of its own, as the guide says for a service
+        run: |
+          block() { python3 scripts/follow_guides.py --show docs/OPERATIONS.md "$@"; }
+          block Backups sh | grep --invert-match 'systemctl edit' | bash -euxo pipefail
+          sudo mkdir -p /etc/systemd/system/nova-server.service.d
+          block Backups ini | sudo tee /etc/systemd/system/nova-server.service.d/override.conf
+          sudo systemctl daemon-reload
+          echo 'backup_dir = "/backups/nova"' | sudo tee -a /etc/nova/nova.toml
+          sudo systemctl restart nova-server
+          for _ in {1..60}; do nova-cli PING >/dev/null 2>&1 && break; sleep 1; done
+          [[ $(nova-cli --raw WRITE cpu.usage 2000 2.5) == OK ]]
+      - name: Back up every night, run as cron runs it
+        run: |
+          block() { python3 scripts/follow_guides.py --show docs/OPERATIONS.md "$@"; }
+          block "Every night" bash > nova-backup
+          block "Every night" sh | grep --invert-match 'crontab -u nova -e' | bash -euxo pipefail
+          # A backup from more than 7 days ago, which the script deletes once the new one is complete.
+          sudo install -d -o nova -g nova /backups/nova/2026-01-01T000000Z
+          sudo touch -d '9 days ago' /backups/nova/2026-01-01T000000Z
+          # This server has no password, so the variable is left out, as the guide says.
+          line=$(block "Every night" text)
+          line=${line/NOVA_PASSWORD_FILE=\/etc\/nova\/password /}
+          echo "$line" | sudo crontab -u nova -
+          sudo crontab -u nova -l
+          # cron runs the command with sh, as the user, with a PATH that lacks /usr/local/bin.
+          command=$(cut -d ' ' -f 6- <<<"$line")
+          sudo -u nova env -i HOME=/var/lib/nova LOGNAME=nova SHELL=/bin/sh PATH=/usr/bin:/bin sh -c "$command"
+          sudo ls -l /backups/nova
+          [[ ! -e /backups/nova/2026-01-01T000000Z ]]
+          backup=$(sudo find /backups/nova -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' | sort | tail -n 1)
+          [[ $(sudo stat --format %U "$backup") == nova ]]
+          sudo -u nova /usr/local/bin/nova-server check-backup "$backup"
+          echo "BACKUP=$backup" >> "$GITHUB_ENV"
+      - name: Restore as the user nova, as the guide says for a service
+        run: |
+          # Written after the backup, so the restore must take it away.
+          [[ $(nova-cli --raw WRITE cpu.usage 3000 3.5) == OK ]]
+          python3 scripts/follow_guides.py --show docs/OPERATIONS.md "Restoring a backup" sh 1 \
+            | sed "s|/backups/nova/2026-12-14T021500Z|$BACKUP|" | bash -euxo pipefail
+          for _ in {1..60}; do nova-cli PING >/dev/null 2>&1 && break; sleep 1; done
+          [[ $(nova-cli --raw RANGE cpu.usage 0 5000) == "POINTS 2 1000 1.5 2000 2.5" ]]
+          sudo test -d /var/lib/nova-old
+          [[ -z $(sudo find /var/lib/nova ! -user nova) ]]
+      - name: Repair as the user nova, as the guide says for a service
+        run: |
+          python3 scripts/follow_guides.py --show docs/OPERATIONS.md "As a service" sh | bash -euxo pipefail
+          for _ in {1..60}; do nova-cli PING >/dev/null 2>&1 && break; sleep 1; done
+          [[ $(nova-cli --raw RANGE cpu.usage 0 5000) == "POINTS 2 1000 1.5 2000 2.5" ]]
+          [[ -z $(sudo find /var/lib/nova ! -user nova) ]]
+      # Without a real authority: certificates of its own stand where Certbot puts its files, and the hook copies them.
+      - name: Take a renewed certificate from Certbot's hook, as the guide says
+        run: |
+          live=/etc/letsencrypt/live/nova.example
+          hook=/etc/letsencrypt/renewal-hooks/deploy/nova
+          sudo mkdir -p "$live" "$(dirname "$hook")"
+          renew() {
+            sudo openssl req -x509 -newkey rsa:2048 -nodes -days "$1" -subj /CN=nova \
+              -addext subjectAltName=IP:127.0.0.1 -keyout "$live/privkey.pem" -out "$live/fullchain.pem" 2>/dev/null
+            sudo "$hook"
+            sudo openssl x509 -in "$live/fullchain.pem" -noout -fingerprint -sha256
+          }
+          served() {
+            openssl s_client -connect 127.0.0.1:7425 </dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256
+          }
+          python3 scripts/follow_guides.py --show docs/OPERATIONS.md "With Certbot" sh | sudo tee "$hook"
+          sudo chmod 755 "$hook"
+          first=$(renew 30)
+          [[ $(sudo stat --format '%U:%G %a' /etc/nova/key.pem) == "root:nova 640" ]]
+          [[ $(sudo stat --format '%U:%G %a' /etc/nova/cert.pem) == "root:nova 640" ]]
+          printf '%s\n' 'tls_listen = "127.0.0.1:7425"' 'tls_cert_file = "/etc/nova/cert.pem"' \
+            'tls_key_file = "/etc/nova/key.pem"' | sudo tee -a /etc/nova/nova.toml
+          sudo systemctl restart nova-server
+          for _ in {1..60}; do [[ $(served) == "$first" ]] && break; sleep 1; done
+          [[ $(served) == "$first" ]]
+          # The guide says that Nova uses the new files within 20 seconds.
+          renewed=$(renew 90)
+          for _ in {1..25}; do [[ $(served) == "$renewed" ]] && break; sleep 1; done
+          [[ $(served) == "$renewed" ]]
       - name: Stop cleanly
         run: |
           sudo systemctl stop nova-server
