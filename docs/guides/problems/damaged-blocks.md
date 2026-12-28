@@ -19,7 +19,8 @@ block often comes from a disk that is failing, so other files can follow.
 1. If you have a backup from after the points were written, that is the easiest: [restore
    it](../../OPERATIONS.md#restoring-a-backup), and stop here.
 2. Stop Nova, and make a copy of the data directory.
-3. Look at what is damaged. This changes nothing:
+3. Look at what is damaged. This changes nothing. As a service, write [`sudo -u nova`](../../OPERATIONS.md#as-a-service)
+   in front of this command and the next one:
 
    ```bash
    nova-server repair --data-dir /var/lib/nova

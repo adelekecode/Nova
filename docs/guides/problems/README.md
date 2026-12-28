@@ -7,6 +7,9 @@ the page that helps:
 curl -s http://127.0.0.1:7423/status
 ```
 
+If Nova has a password and the address isn't only for this computer, add `-u default`, and `curl` asks for it. [With
+Docker](../../OPERATIONS.md#monitoring), the address has to be opened first.
+
 If Nova doesn't run at all, [When Nova doesn't start](../not-starting.md) has the messages and what to do.
 
 | Problem | Is data at risk? | First step |

@@ -1,7 +1,9 @@
 # Running Nova
 
-How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients
-can send, and the [guides](guides/README.md) go through common tasks step by step.
+How to start, configure, watch, and repair a server. [COMMANDS.md](COMMANDS.md) describes what clients can send, and the
+[guides](guides/README.md) go through common tasks step by step. Words such as *segment*, *block*, *checkpoint*, and
+*log* are explained in [ARCHITECTURE.md](../ARCHITECTURE.md#words), and so is [every
+file](../ARCHITECTURE.md#what-is-on-the-disk) of the data directory.
 
 ## Starting and stopping
 
@@ -65,6 +67,19 @@ With `systemctl edit`, `MemoryMax=2G` gives Nova a limit, which it [follows by i
 such as `password_file` or `tls_key_file`, have to be readable by the group `nova`: put them in `/etc/nova`, and let them
 belong to `root:nova` with mode `0640`.
 
+**Commands of `nova-server` that open the data directory**, such as `repair`, `migrate`, `restore`, `segments`, and
+`changes`, belong to the user `nova`, like all files there. So write `sudo -u nova` in front, and the whole path, since
+some systems don't look in `/usr/local/bin` for it:
+
+```sh
+sudo systemctl stop nova-server
+sudo -u nova /usr/local/bin/nova-server repair --config /etc/nova/nova.toml
+sudo systemctl start nova-server
+```
+
+As root, a repair leaves files that Nova can't write, and then it doesn't start. If that has happened, `sudo chown -R
+nova:nova /var/lib/nova` helps.
+
 To remove Nova, stop the service, and delete the unit and the programs. The data stays in `/var/lib/nova`:
 
 ```bash
@@ -72,6 +87,26 @@ sudo systemctl disable --now nova-server
 sudo rm /etc/systemd/system/nova-server.service /usr/local/bin/nova-server /usr/local/bin/nova-cli
 sudo systemctl daemon-reload
 ```
+
+### With Docker
+
+[Install Nova](guides/installing.md#with-docker) says how to start it. In the directory with `compose.yaml`:
+
+- **`nova-cli`** is in the container that runs: `docker compose exec nova nova-cli`.
+- **`nova-server`** with a command, such as `repair`, needs a container of its own while the server is stopped. It has
+  the same settings and the same data:
+
+  ```sh
+  docker compose stop nova
+  docker compose run --rm nova repair
+  docker compose up --detach --wait
+  ```
+
+  `check-config` and `check-backup` don't need the stop.
+- **Settings** are variables under `environment`: `NOVA_` and the name of the [setting](#configuration-file) in capital
+  letters, such as `NOVA_RETENTION: 30d`. `docker compose up --detach --wait` uses them.
+- **Files** that Nova reads have to be in a directory that `volumes` names, and the user 65532 has to be able to read
+  them. The image has no shell.
 
 ### On Kubernetes
 
@@ -206,6 +241,28 @@ password_file = "/etc/nova/password"
 4. **Check the firewall.** Open only the port of `tls_listen`, and of `http_listen` if you use it. With Docker, write the
    address of a port that should stay private, as in `127.0.0.1:7422:7422`, because Docker opens ports past firewalls
    such as `ufw`.
+
+**With Docker,** put `cert.pem` and `key.pem` into a directory that only the user of the container can read, and add
+the rest to `compose.yaml`. The password stays as it is, in `.env`:
+
+```sh
+sudo install -d -o 65532 -g 65532 -m 700 /etc/nova-docker
+sudo install -o 65532 -g 65532 -m 400 cert.pem key.pem /etc/nova-docker
+```
+
+```yaml
+    environment:
+      NOVA_TLS_LISTEN: 0.0.0.0:7425
+      NOVA_TLS_CERT_FILE: /etc/nova/cert.pem
+      NOVA_TLS_KEY_FILE: /etc/nova/key.pem
+    ports:
+      - "7425:7425"
+    volumes:
+      - /etc/nova-docker:/etc/nova:ro
+```
+
+Add these lines to the ones that are there, and leave `127.0.0.1:7422:7422` as it is. Name the directory under `volumes`
+and not the two files, or Nova doesn't see new ones after you replace them.
 
 At the start, the log names every address that Nova listens on. Check from another machine that only the ones you meant
 answer. What this still doesn't protect against is listed in the [security policy](../SECURITY.md).
@@ -508,6 +565,22 @@ scrape_configs:
       password_file: /etc/prometheus/nova-password
 ```
 
+By hand, `curl` asks for the password of the user `default`, or of any other with the right `read`:
+
+```sh
+curl -u default http://127.0.0.1:7423/status
+```
+
+**With Docker,** the address isn't open until you add it to `compose.yaml`. `127.0.0.1` in front of the port keeps it on
+this computer, but Nova can't see that, so the login is needed:
+
+```yaml
+    environment:
+      NOVA_STATUS_LISTEN: 0.0.0.0:7423
+    ports:
+      - "127.0.0.1:7423:7423"
+```
+
 `/health` and `/ready` stay open for load balancers. At most 64 connections to this address are open at a time. If
 another comes, Nova closes the one that has waited the longest without a complete request, so clients that send nothing
 can't keep a load balancer from its answer. With `status_tls = true`, every request has to use `https://`. With
@@ -608,10 +681,11 @@ Without automatic failover, a primary that stopped while a replica took over com
 `handover=waiting` in `REPLICA`, since it can't know whether the replica did. It goes on as the primary once that
 replica follows it again, and steps aside once the replica, as the new primary, calls it, which a new primary does with
 pauses that grow from a second to a minute. A primary that stopped before it began to hand over comes back as the
-primary and refuses that call. If the replica was forced meanwhile, both accept writes until a person sends
-`REPLICA OF <new primary>` to the old one; the new primary shows that as the problem
-[two servers accept writes](guides/problems/two-primaries.md). If neither can happen, `/status` says what a person can do: `REPLICA OF <new primary>`, or `REPLICA PROMOTE
-FORCE` if no other server took over. It never accepts writes only because time has passed.
+primary and refuses that call. If the replica was forced meanwhile, both accept writes until a person sends `REPLICA OF
+<new primary>` to the old one; the new primary shows that as the problem [two servers accept
+writes](guides/problems/two-primaries.md). If neither can happen, `/status` says what a person can do: `REPLICA OF <new
+primary>`, or `REPLICA PROMOTE FORCE` if no other server took over. It never accepts writes only because time has
+passed.
 
 ### Disk space
 
@@ -671,6 +745,25 @@ cargo run --release -p nova-cli -- BACKUP START
 The directory has to exist, so that nothing is written to the wrong disk when the right one is away. The server starts
 without it as well, with a warning. Each database needs a directory of its own.
 
+**As a [service](#as-a-service),** Nova may only write in `/var/lib/nova`, so the directory needs three things. It has
+to belong to the user `nova`:
+
+```sh
+sudo install -d -o nova -g nova -m 700 /backups/nova
+sudo systemctl edit nova-server
+```
+
+The editor that opens gets these lines. The `-` lets Nova start while the directory is away:
+
+```ini
+[Service]
+ReadWritePaths=-/backups/nova
+```
+
+And `/etc/nova/nova.toml` gets `backup_dir = "/backups/nova"`. Then run `sudo systemctl restart nova-server`, and make a
+first backup, since `check-config` doesn't notice if one of the three is missing. A directory under `/home` doesn't
+work, because the service can't see it.
+
 [`BACKUP START`](COMMANDS.md#backups) answers once the backup is complete, which can take hours for a large database.
 Writes and queries go on meanwhile. Nova only starts a backup if there is enough space, and gives it up rather than let a
 disk run full. A backup that isn't complete has a name that ends with `.partial`, and the next one removes it.
@@ -690,20 +783,33 @@ either, so protect it like the database.
 ### Every night
 
 With this script, `cron` makes a backup every night and keeps those of the last 7 days. Nova itself never deletes a
-backup.
+backup. Save it as `nova-backup`:
 
 ```bash
 #!/bin/sh
 set -eu
 backups=/backups/nova
 # This ends the script unless the backup is complete and without damage. So the last good one is never deleted.
-nova-cli BACKUP START > /dev/null
+/usr/local/bin/nova-cli BACKUP START > /dev/null
 find "$backups" -mindepth 1 -maxdepth 1 -type d -name '20*T*Z' -mtime +7 -exec rm -r {} +
 ```
+
+Put it in place, and open the timetable of the user that the backups belong to, which is `nova` for a service:
+
+```sh
+sudo install -m 755 nova-backup /usr/local/bin/nova-backup
+sudo crontab -u nova -e
+```
+
+This line runs it every night at 2:15. Leave out the variable if Nova has no password:
 
 ```text
 15 2 * * * NOVA_PASSWORD_FILE=/etc/nova/password /usr/local/bin/nova-backup
 ```
+
+The user has to be able to read that file. Run it once by hand to see whether it works: `sudo -u nova
+NOVA_PASSWORD_FILE=/etc/nova/password /usr/local/bin/nova-backup`. `cron` doesn't look in `/usr/local/bin` by itself,
+hence the whole paths.
 
 | Exit status | Meaning |
 | --- | --- |
@@ -726,7 +832,9 @@ With [Docker](../README.md#with-docker), make a directory that the user 65532 ca
       - /backups/nova:/backups
 ```
 
-In the script, the command is then `docker compose exec -T nova nova-cli BACKUP START`, run where `compose.yaml` is.
+In the script, the command is then `docker compose exec -T nova nova-cli BACKUP START`, after a `cd` to where
+`compose.yaml` is. Put its line into the timetable of root, with `sudo crontab -e`. It needs no password, since the
+container has it.
 
 ### Restoring a backup
 
@@ -746,6 +854,32 @@ server:
 cargo run --release -p nova-server -- restore /backups/nova/2026-12-14T021500Z --data-dir ./nova-data-restored
 cargo run --release -p nova-server -- --data-dir ./nova-data-restored
 ```
+
+**As a service,** put the old data directory aside, and restore as the user `nova` into its place:
+
+```sh
+sudo systemctl stop nova-server
+sudo mv /var/lib/nova /var/lib/nova-old
+sudo install -d -o nova -g nova -m 700 /var/lib/nova
+sudo -u nova /usr/local/bin/nova-server restore /backups/nova/2026-12-14T021500Z \
+  --config /etc/nova/nova.toml --data-dir /var/lib/nova
+sudo systemctl start nova-server
+```
+
+**With Docker,** restore into a new volume, so that the old one stays. In `compose.yaml`, write `data-restored:/data` in
+place of `data:/data`, and add `data-restored:` below `data:` at the end of the file. Then, where the backup is
+`/backups/nova/2026-12-14T021500Z` outside of the container:
+
+```sh
+docker compose down
+docker compose run --rm nova restore /backups/2026-12-14T021500Z
+docker compose up --detach --wait
+```
+
+**With replicas,** a restored database begins a history of its own, so the others can't go on with their data.
+[Two servers that take over from each other](guides/pairs.md#restore-a-backup) start again together. Without automatic
+failover, restore on the primary, and start each replica with an empty data directory: it gets a copy.
+[Kubernetes](../deploy/kubernetes/README.md#restore-one) has steps of its own.
 
 This checks the backup first, and never changes it. Keep the old data directory until you know that everything is
 there. If the restore is interrupted, the server refuses the new directory. Delete it, and start again.
@@ -990,6 +1124,9 @@ For any other log, use `current` and not `earlier`. Then add `--apply`. With the
 but the original is kept in any case.
 
 ## Repairing damaged segments
+
+The commands here are for the user that runs Nova. [As a service](#as-a-service), write `sudo -u nova` in front, and
+[with Docker](#with-docker) `docker compose run --rm nova` in place of `nova-server`.
 
 **Each segment, one of the compressed files that points move to from memory, has a copy of its index next to it:**
 `<number>.index`, which is much smaller. If the start or the index of a segment is damaged, or the file was cut short,

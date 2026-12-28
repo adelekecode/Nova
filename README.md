@@ -105,7 +105,7 @@ The data is in a volume, so it is still there after `docker compose down` and th
 | **Rollups** | [Values per minute or hour](docs/COMMANDS.md#rollups) that Nova keeps up to date by itself, and keeps longer than the points |
 | **Storage** | Bounded memory, compressed files on disk that merge in the background, and a tool to repair damaged files |
 | **Backups** | [Copies of a database in use](docs/OPERATIONS.md#backups), which are checked before they are restored |
-| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default |
+| **Replication** | [Replicas](docs/COMMANDS.md#replication) that follow a primary and answer queries, and [automatic failover](docs/COMMANDS.md#automatic-failover) with three voters. New, and off by default. Failover isn't ready to be relied on yet |
 | **Operation** | Health checks, Prometheus metrics, and settings from a file, the environment, or the command line |
 | **Safety** | A [password](docs/OPERATIONS.md#passwords), without which Nova only listens on this computer, [users with rights of their own](docs/OPERATIONS.md#users), and [encrypted connections](docs/OPERATIONS.md#encryption). Limits on memory, series, connections, and request size, so that a client can't exhaust the server |
 
@@ -299,7 +299,8 @@ protocols can evolve without turning Nova into a monolith.
 Nova is young, and contributors can still shape its foundations. Crash and corruption tests, realistic
 datasets, benchmarks on other hardware, documentation, and careful reviews all help.
 
-- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test, and propose a change.
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build, test, and propose a change, and
+  [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) what a change has to touch, the kinds of tests, and what CI checks.
 - Decisions are made in the open. Large ones start as an [RFC](docs/rfcs/README.md), and others are kept as
   [decision records](docs/adr/README.md).
 - [The changelog](CHANGELOG.md) lists what changed.

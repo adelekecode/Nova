@@ -135,7 +135,17 @@ Below `/prometheus/`, errors [look like those of Prometheus](PROMQL.md#errors).
 | 422 | A limit doesn't allow it. Sending it again doesn't help |
 | 429 | Too many wrong passwords came from this address |
 | 500 | The server has a problem, such as a damaged file. Its log says more |
-| 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment. `Retry-After` says how many seconds to wait |
+| 503 | **Try again later.** The server is busy, its disk is full, or it doesn't have room for more points at the moment. `Retry-After` says how many seconds to wait. **The codes `READ_ONLY` and `REPLACED` are different:** see below |
+
+**With [replicas](COMMANDS.md#replication), a write can reach the wrong server.** These answers have the status 503 too:
+
+| Code | Meaning, and what to do |
+| --- | --- |
+| `READ_ONLY` | This server is a replica, and the message names its primary. Trying again here doesn't help until this server becomes the primary. Write to the primary |
+| `REPLACED` | This server was the primary, and another one took over. Write to that one |
+| `NO_MAJORITY` | The primary can't reach a majority of the [voters](COMMANDS.md#automatic-failover). It passes once it can, or another server takes over. The write may have been stored all the same, so send it again |
+
+A load balancer that sends writes only to the server whose `/ready?role=primary` answers with 200 avoids the first two.
 
 If a request isn't HTTP at all or has headers that are too long, the answer has a status but no body.
 

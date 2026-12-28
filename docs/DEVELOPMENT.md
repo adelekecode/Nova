@@ -54,8 +54,9 @@ most people. If you can't say when somebody would change it, leave it out.
 ### A metric or a field of `/status`
 
 Metrics are in [`server/src/monitor.rs`](../crates/server/src/monitor.rs) and `crates/engine/src/metrics.rs`. The test
-`every_metric_is_documented` in `server/tests/status.rs` compares them with the document that lists them all, and names those
-that it lacks. If somebody should be woken because of it, add a rule to [`alerts.yml`](../deploy/grafana/README.md#alerts).
+`every_metric_is_documented` in `server/tests/status.rs` compares them with [METRICS.md](METRICS.md), which lists them
+all, and names those that it lacks. Another test there checks that every rule is about metrics that exist. If somebody
+should be woken because of it, add a rule to [`alerts.yml`](../deploy/grafana/README.md#alerts).
 
 ### A problem on `/status`
 

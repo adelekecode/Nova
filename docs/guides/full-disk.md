@@ -26,6 +26,8 @@ monitoring, look from time to time:
 curl -s http://127.0.0.1:7423/status
 ```
 
+[With Docker, or from another machine](../OPERATIONS.md#monitoring), it needs a little more.
+
 Lines that start with `problem:` say what is wrong, and name [the page](problems/README.md) that helps.
 
 ## Make room

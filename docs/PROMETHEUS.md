@@ -156,4 +156,9 @@ Nova counts on its own side, on the [status address](OPERATIONS.md#monitoring):
 | 413, 415 | It is too large, or not remote write 1.0 | Drops it |
 | 500, 503 | It can't be stored now | Tries again |
 
+**With [replicas](COMMANDS.md#replication), Prometheus has to write to the primary.** A replica answers with 503 and
+`READ_ONLY`, so Prometheus tries again and again, keeps the samples for about two hours, and then drops them. After a
+takeover, that happens with the old primary's address. So let Prometheus write to a load balancer that asks for
+`/ready?role=primary`.
+
 [RFC 0017](rfcs/0017-receive-data-from-prometheus.md) explains why it works like this.

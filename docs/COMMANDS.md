@@ -10,7 +10,7 @@ to write and query over HTTP.
 | `PING` | Check server health |
 | `WRITE <series> <timestamp-ms> <value>` | Write one point |
 | `BATCH <series> <timestamp-ms> <value> [<series> <timestamp-ms> <value> ...]` | Write multiple points as one atomic WAL frame |
-| `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of one series |
+| `RANGE <series> <start-ms> <end-ms>` | Read an inclusive time range of [one series](#queries) |
 | `QUERY <selector> <start-ms> <end-ms> [<operation>]` | Read or [aggregate](#queries) every series that matches conditions on labels |
 | `EXPLAIN QUERY ...` | Run a query and show what it cost instead of its result |
 | `EXPLAIN DELETE ...`, `EXPLAIN RETENTION SET ...`, `EXPLAIN RETENTION REMOVE ...` | Show [what the command would remove](#seeing-what-a-command-would-remove), and change nothing |
@@ -80,6 +80,13 @@ timestamps and values, all separated by spaces:
 
 ```text
 SERIES 2 cpu.usage{region="accra"} 1 0 5 cpu.usage{region="lagos"} 2 0 20 60000 21.5
+```
+
+`RANGE` reads one series, so its answer is only `POINTS <count>` and the points, with `;` between them. Without any, it
+is `POINTS 0`, followed by a space:
+
+```text
+POINTS 2 0 20;60000 21.5
 ```
 
 If points that the answer needs can't be [read](OPERATIONS.md#repairing-damaged-segments), it comes without them, and
@@ -519,6 +526,9 @@ A replica connects to its primary like any client, logs in as a user with the ri
 the setting `replication`, it answers `OK <version> <version of Nova>` with the highest version that both speak, and
 from then on both send binary messages in it on that connection, as [RFC 0021](rfcs/0021-replication.md#the-protocol)
 describes. No other client needs this command.
+
+[Two servers that take over from each other](guides/pairs.md) shows how to set it up. **Automatic failover isn't ready
+to be relied on yet**: [RFC 0026](rfcs/0026-automatic-failover.md) says what is missing.
 
 A replica answers reads as usual, but refuses everything that changes data with `READ_ONLY`, and names the address of
 its primary in the message. Over Redis, the code is `READONLY`, as Redis clients expect.

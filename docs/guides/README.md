@@ -23,5 +23,8 @@ For programs, there are guides for [Python, TypeScript, Go, and Java](../../clie
 [Rust](../../crates/client/README.md).
 
 The guides write `nova-server` and `nova-cli`, as after [installing](installing.md) them. With Docker, `nova-cli` is in
-the container: write `docker compose exec nova nova-cli` in its place. Lines that start with `$` are what you type, and
-the lines below are the answer. Your times will be different.
+the container: write `docker compose exec nova nova-cli` in its place, and [`docker compose run --rm
+nova`](../OPERATIONS.md#with-docker) in place of `nova-server`. As a service, commands that open the data directory
+[need the user `nova`](../OPERATIONS.md#as-a-service). Words such as *segment*, *block*, *checkpoint*, and *log* are
+explained [in one place](../../ARCHITECTURE.md#words). Lines that start with `$` are what you type, and the lines below
+are the answer. Your times will be different.
