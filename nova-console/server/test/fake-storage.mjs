@@ -27,7 +27,8 @@ function isSigned(request, url, secret) {
 
 /**
  * `files` can be changed. With `keepMs`, each is deleted that long after it was stored, as rules of a bucket do.
- * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time.
+ * `mode` is "normal", "down", "refusing", or "slow", which sends little at a time. It is "lacking" if it lists files and
+ * then doesn't have them, and "cut" if its lists end in the middle.
  */
 export async function fakeStorage(port, secret, bucket) {
   const storage = { files: new Map(), mode: "normal", asked: [], changed: [], pageSize: 1000, keepMs: Infinity };
@@ -75,9 +76,10 @@ export async function fakeStorage(port, secret, bucket) {
         .filter((name) => name.startsWith(url.searchParams.get("prefix")) && name > (url.searchParams.get("start-after") ?? ""));
       const shown = names.slice(0, storage.pageSize);
       const entries = shown.map((name) => `<Contents><Key>${name}</Key><Size>${storage.files.get(name).length}</Size></Contents>`);
-      return answer.end(`<?xml version="1.0"?><ListBucketResult><IsTruncated>${shown.length < names.length}</IsTruncated>${entries.join("")}</ListBucketResult>`);
+      const list = `<?xml version="1.0"?><ListBucketResult><IsTruncated>${shown.length < names.length}</IsTruncated>${entries.join("")}</ListBucketResult>`;
+      return answer.end(storage.mode === "cut" ? list.slice(0, 70) : list);
     }
-    const file = storage.files.get(name);
+    const file = storage.mode === "lacking" ? undefined : storage.files.get(name);
     if (!file) return fail(answer, 404, "NoSuchKey");
     answer.writeHead(200, { "content-length": file.length });
     if (storage.mode !== "slow") return answer.end(file);

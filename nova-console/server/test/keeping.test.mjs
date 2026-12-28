@@ -247,7 +247,11 @@ test("restoring the last good backup brings everything back", async () => {
 });
 
 test("without room for its backup, a database goes on, and its last good one is kept", async () => {
+  // One that is lost and waits, whose only backup is none that counts as good.
+  const waiting = await databaseOf("waiting", 9);
   await stopConsole();
+  await byHand("backup", waiting.id);
+  rmSync(folderOf(waiting), { recursive: true });
   const startedAt = Date.now();
   // As much as has to stay free anyway.
   await startConsole(true, { TEST_FREE_BYTES: `${64 * 1024 * 1024}` });
@@ -263,4 +267,9 @@ test("without room for its backup, a database goes on, and its last good one is 
   // It never stopped for a backup that there is no room for.
   const starts = log.split("\n").filter((line) => line.includes("a database is running") && line.includes(healthy.id));
   assert.equal(starts.length, 1, starts.join("\n"));
+  assert.equal((await inState(waiting, "restoring")).loss, null);
+  await stopConsole();
+  await startConsole(false);
+  await inState(waiting, "running");
+  assert.deepEqual(await valuesIn(waiting), [9]);
 });

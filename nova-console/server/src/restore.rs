@@ -2,17 +2,19 @@
 //!
 //! Postgres knows every database, also after its folder is gone, as it is when a server without a volume is replaced.
 //! Starting such a database would make a new and empty one. So it doesn't start: the newest backup that can be read
-//! takes the place of its folder first. Without any backup it starts empty, and its owner is told so.
+//! takes the place of its folder first. One that never had a backup starts empty, and its owner is told so. If there was
+//! one, and the storage says that there is none, it waits: only its owner can decide to start without it.
 //!
 //! Until the last step, a restore only touches the folder `.backups`, which every start empties. The last step gives
 //! the finished folder its name, so a server that ends in between finds the database missing again, and starts over.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -37,6 +39,9 @@ const YOUNG: i64 = 10 * MINUTE;
 const RESTORES_AT_ONCE: usize = 4;
 const FIRST_PAUSE: Duration = Duration::from_secs(5);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
+/// The log says why databases wait after this time, and again after a day, or once twice as many do.
+const TOLD_EVERY: Duration = Duration::from_secs(3);
+const TOLD_AGAIN: Duration = Duration::from_secs(86_400);
 /// Between attempts that read whole backups each time.
 const COSTLY_PAUSE: Duration = Duration::from_secs(3600);
 
@@ -45,6 +50,12 @@ const COSTLY_PAUSE: Duration = Duration::from_secs(3600);
 enum Problem {
     Unreachable(String),
     Refused(String),
+    /// The storage contradicts itself.
+    Wrong(String),
+    /// The storage has no backup, but there was one. That can be the wrong storage, so nothing starts empty for it.
+    Gone,
+    /// There was a backup, but no storage is set.
+    NoSettings,
     /// There are backups, but none can be read. That can be a wrong key as well, so nothing starts empty for it.
     Unreadable(usize),
     NoRoom(NoRoom),
@@ -63,6 +74,18 @@ impl Problem {
                 "The storage with its backups refuses the console. That doesn't pass by itself: the people who run \
                  this console have to correct its settings."
             }
+            Self::Wrong(_) => {
+                "The storage with its backups gives wrong answers at the moment. The console keeps trying, and the \
+                 database starts as soon as its backup is back."
+            }
+            Self::Gone => {
+                "The storage says that it has no backup of this database, although there was one. The console keeps \
+                 looking for it, and the people who run this console have to look at its settings."
+            }
+            Self::NoSettings => {
+                "There was a backup of this database, but this console has no storage for backups at the moment. The \
+                 people who run it have to correct its settings."
+            }
             Self::Unreadable(_) => {
                 "None of its backups can be read. That doesn't pass by itself: the people who run this console have \
                  to look at it."
@@ -77,7 +100,7 @@ impl Problem {
 
     fn pause(&self, usual: Duration) -> Duration {
         match self {
-            Self::Unreadable(_) | Self::NoRoom(_) => COSTLY_PAUSE,
+            Self::Unreadable(_) | Self::NoRoom(_) | Self::NoSettings => COSTLY_PAUSE,
             _ => usual,
         }
     }
@@ -91,6 +114,14 @@ impl std::fmt::Display for Problem {
                 f,
                 "the storage refuses the console, so the BACKUP_ settings have to be corrected: {text}"
             ),
+            Self::Wrong(text) => f.write_str(text),
+            Self::Gone => f.write_str(
+                "the storage has no backup of it, although there was one: BACKUP_URL or BACKUP_BUCKET may name another \
+                 storage",
+            ),
+            Self::NoSettings => {
+                f.write_str("there was a backup of it, but BACKUP_URL is not set")
+            }
             Self::Unreadable(count) => write!(
                 f,
                 "none of its {count} backups can be read: BACKUP_KEY is another one, or they are damaged"
@@ -167,21 +198,69 @@ pub async fn bring_back(app: Arc<App>, lost: Vec<Uuid>, is_kept: bool) {
         databases = lost.len(),
         "databases are without their files, and are restored now"
     );
-    let places = Semaphore::new(RESTORES_AT_ONCE);
-    join_all(
-        lost.into_iter()
-            .map(|id| bring_back_one(&app, id, is_kept, &places)),
-    )
-    .await;
+    let (places, waits) = (Semaphore::new(RESTORES_AT_ONCE), Waits::default());
+    let all = lost
+        .into_iter()
+        .map(|id| bring_back_one(&app, id, is_kept, &places, &waits));
+    tokio::select! {
+        _ = join_all(all) => {}
+        () = waits.tell() => {}
+    }
 }
 
-async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore) {
+/// Which databases wait for their backup, and why. If many do, it is mostly for the same reason, such as a wrong
+/// setting, which the log then says once and not for each of them.
+#[derive(Default)]
+struct Waits(Mutex<BTreeMap<Uuid, Wait>>);
+
+struct Wait {
+    /// The same for everything that is wrong in the same way.
+    kind: &'static str,
+    reason: String,
+}
+
+impl Waits {
+    fn all(&self) -> MutexGuard<'_, BTreeMap<Uuid, Wait>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Logs every reason that is new, or that many more databases wait for than when it was last told.
+    async fn tell(&self) {
+        let mut told: BTreeMap<&'static str, (usize, Instant)> = BTreeMap::new();
+        loop {
+            // So that those that find the same at the same time are told together.
+            tokio::time::sleep(TOLD_EVERY).await;
+            for (kind, (databases, example, reason)) in self.reasons() {
+                let is_known = told.get(kind).is_some_and(|(before, at)| {
+                    databases < before * 2 && at.elapsed() < TOLD_AGAIN
+                });
+                if !is_known {
+                    warn!(databases, %example, reason, "databases wait for their backups, and the console keeps trying");
+                    told.insert(kind, (databases, Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// For each reason how many wait for it, with one of them and what it says there.
+    fn reasons(&self) -> BTreeMap<&'static str, (usize, Uuid, String)> {
+        let mut reasons = BTreeMap::new();
+        for (id, wait) in self.all().iter() {
+            let first = || (0, *id, wait.reason.clone());
+            reasons.entry(wait.kind).or_insert_with(first).0 += 1;
+        }
+        reasons
+    }
+}
+
+async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore, waits: &Waits) {
     let mut usual = FIRST_PAUSE;
     loop {
         let result = {
             // Only while it works, so that those that wait don't keep others from their turn.
             let _place = places.acquire().await;
             if !app.instances.is_lost(id) {
+                waits.all().remove(&id);
                 return;
             }
             restore_or_empty(app, id, is_kept).await
@@ -191,12 +270,16 @@ async fn bring_back_one(app: &App, id: Uuid, is_kept: bool, places: &Semaphore) 
             for_people: problem.for_people(),
             reason: problem.to_string(),
         };
+        let wait = Wait {
+            kind: obstacle.for_people,
+            reason: obstacle.reason.clone(),
+        };
+        waits.all().insert(id, wait);
         app.instances.set_obstacle(id, obstacle);
-        let pause = problem.pause(usual);
-        warn!(database = %id, %problem, next_attempt_in = ?pause, "a database wasn't restored");
-        tokio::time::sleep(pause).await;
+        tokio::time::sleep(problem.pause(usual)).await;
         usual = (usual * 2).min(LONGEST_PAUSE);
     }
+    waits.all().remove(&id);
     // If it doesn't start, that is in the log already, and it is tried again.
     if let Err(error) = start_if_wanted(app, id).await
         && !matches!(app.instances.state(id), State::Failed { .. })
@@ -223,6 +306,9 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         ", AND THE NEXT DEPLOY WILL LOSE IT AGAIN: there is no volume at DATA_DIR"
     };
     let Some(backups) = &app.config.backups else {
+        if had_backup(app, id).await? {
+            return Err(Problem::NoSettings);
+        }
         if settle_empty(app, id).await? {
             app.activity.tell(id, None, Event::StartedEmpty);
             error!(database = %id, "a database was lost, and starts empty: there are no backups, as BACKUP_URL is not set{next}");
@@ -230,7 +316,14 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
         return Ok(());
     };
     let staging = Staging::new(app.instances.root(), id);
-    let result = newest_readable(&app.http, backups, id, &staging).await;
+    let result = match newest_readable(app, backups, id, &staging).await {
+        Ok(None) => match had_backup(app, id).await {
+            Ok(true) => Err(Problem::Gone),
+            Ok(false) => Ok(None),
+            Err(error) => Err(error.into()),
+        },
+        result => result,
+    };
     let settled = match result {
         Ok(Some(stored)) => {
             let settled = settle_restored(app, id, &stored, &staging.unpacked).await;
@@ -261,6 +354,15 @@ async fn restore_or_empty(app: &App, id: Uuid, is_kept: bool) -> Result<(), Prob
     staging.clear().await;
     settled?;
     Ok(())
+}
+
+/// Whether there ever was a backup, as far as anybody knows.
+async fn had_backup(app: &App, id: Uuid) -> anyhow::Result<bool> {
+    let client = app.postgres.get().await?;
+    let query =
+        "SELECT backup_at IS NOT NULL OR good_backup_at IS NOT NULL FROM databases WHERE id = $1";
+    let row = client.query_opt(query, &[&id]).await?;
+    Ok(row.is_some_and(|row| row.get(0)))
 }
 
 /// Where a backup is until it is whole. The names can't be taken for a database.
@@ -297,18 +399,30 @@ impl Staging {
 
 /// Unpacks the newest backup that can be read into `staging`. Returns `None` if there isn't any backup.
 async fn newest_readable(
-    http: &reqwest::Client,
+    app: &App,
     backups: &Backups,
     id: Uuid,
     staging: &Staging,
 ) -> Result<Option<Stored>, Problem> {
+    let http = &app.http;
+    let all = backup::list(http, backups, id).await.map_err(of_storage)?;
+    // The bucket can delete them all while this one waits, and then it still must not start empty.
+    if let Some(newest) = all.first() {
+        backup::note_known(app, id, newest.at).await?;
+    }
     let mut unreadable = 0;
-    for stored in backup::list(http, backups, id).await.map_err(of_storage)? {
+    for stored in all {
         staging.clear().await;
         match fetch(http, backups, id, &stored, staging).await? {
             Fetched::Whole => return Ok(Some(stored)),
-            // The rules of the bucket deleted it since it was listed.
-            Fetched::Missing => {}
+            // If the rules of the bucket deleted it since it was listed, the next list doesn't have it.
+            Fetched::Missing => {
+                let name = &stored.name;
+                let text = format!(
+                    "the storage lists the backup {name}, but says that it doesn't have it"
+                );
+                return Err(Problem::Wrong(text));
+            }
             Fetched::Damaged(error) => {
                 unreadable += 1;
                 warn!(database = %id, backup = stored.name, error = format!("{error:#}"), "a backup can't be read, so the one before it is tried");
@@ -324,6 +438,7 @@ async fn newest_readable(
 fn of_storage(trouble: Trouble) -> Problem {
     match trouble {
         Trouble::Unreachable(text) => Problem::Unreachable(text),
+        Trouble::Wrong(text) => Problem::Wrong(text),
         trouble => Problem::Refused(trouble.to_string()),
     }
 }

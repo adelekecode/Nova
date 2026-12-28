@@ -31,7 +31,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    App, damage,
+    App, damage, db,
     instances::{SYSTEM, State, size_of},
     space,
     time::{self, DAY, HOUR},
@@ -51,6 +51,12 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How old the last good backup gets before it is stored again, in days. The bucket keeps each for 8, so the storage can
 /// be away for a few nights.
 const STORED_AGAIN_AFTER: i64 = 3;
+/// Why nobody can say which backup of a database is kept, although there was one.
+const NONE_LEFT: &str = "the storage has no good backup of it, although there was one";
+/// The newest `greatest` of times leaves out one that isn't known.
+const KNOWN: &str =
+    "UPDATE databases SET backup_at = greatest(backup_at, to_timestamp($2::bigint / 1000.0))
+                     WHERE id = $1";
 /// How long a database can take to start after its folder was copied, until its backup counts as one that doesn't.
 const STARTS_WITHIN: Duration = Duration::from_secs(30);
 
@@ -142,6 +148,9 @@ pub async fn keep(app: Arc<App>) {
                         Kind::Whole => (&[], &[database]),
                         Kind::Broken | Kind::Unchecked => (&[], &[]),
                     };
+                    if let Err(error) = note_known(&app, database, stored.at).await {
+                        warn!(%database, error = format!("{error:#}"), "it wasn't noted that a database has a backup");
+                    }
                     if let Err(error) = damage::note(&app, damaged, whole).await {
                         warn!(%database, error = format!("{error:#}"), "it wasn't noted whether a database is damaged");
                     }
@@ -159,7 +168,10 @@ pub async fn keep(app: Arc<App>) {
             let good = match made {
                 Some(made) if made.kind == Kind::Whole => Ok(Some(made.at)),
                 // Also if there is none from tonight at all: the older ones get older all the same.
-                _ => keep_last_good(&app.http, backups, database).await,
+                _ => {
+                    let is_lost = app.instances.is_lost(database);
+                    keep_last_good(&app.http, backups, database, is_lost).await
+                }
             };
             let good = good.map_err(|error| {
                 let error = format!("{error:#}");
@@ -206,24 +218,34 @@ fn day() -> i64 {
 }
 
 /// Stores the last good backup of a database again if the bucket would delete it soon. Returns when it was made, or
-/// `None` if there isn't any.
+/// `None` if there isn't any. One that is lost and waits needs whichever backup there is, so without a good one, the best
+/// of the others stays.
 async fn keep_last_good(
     http: &reqwest::Client,
     backups: &Backups,
     database: Uuid,
+    is_lost: bool,
 ) -> anyhow::Result<Option<i64>> {
     let all = list(http, backups, database).await;
     let all = all.map_err(|trouble| anyhow::anyhow!("{trouble}"))?;
-    let Some(good) = last_good(&all) else {
+    let Some(kept) = to_keep(&all, is_lost) else {
         return Ok(None);
     };
     let now = time::now();
-    if now - good.stored_at >= STORED_AGAIN_AFTER * day() {
-        let again = good.again(now);
-        copy(http, backups, database, &good.name, &again).await?;
-        info!(%database, name = again, "the last good backup is stored again, so that it isn't deleted");
+    if now - kept.stored_at >= STORED_AGAIN_AFTER * day() {
+        let again = kept.again(now);
+        copy(http, backups, database, &kept.name, &again).await?;
+        info!(%database, name = again, "the backup that is kept is stored again, so that it isn't deleted");
     }
-    Ok(Some(good.at))
+    Ok(Some(kept.at).filter(|_| kept.kind == Kind::Whole))
+}
+
+/// Which backup must not go, of a list in the order of `list`.
+fn to_keep(all: &[Stored], is_lost: bool) -> Option<&Stored> {
+    last_good(all).or_else(|| {
+        // Stored more than once, it is there more than once. The first is the one that was stored last.
+        all.first().filter(|_| is_lost)
+    })
 }
 
 /// The newest backup of a whole database. If it was stored more than once, the one that stays the longest.
@@ -241,11 +263,20 @@ async fn note_good(
 ) -> anyhow::Result<()> {
     let client = app.postgres.get().await?;
     match good {
-        Ok(good) => {
+        Ok(Some(good)) => {
             let query = "UPDATE databases SET good_backup_at = to_timestamp($2::bigint / 1000.0),
                                 kept_problem = NULL, kept_problem_since = NULL
                          WHERE id = $1";
             client.execute(query, &[&database, &good]).await?;
+        }
+        // If there was one, that isn't forgotten: it can be the wrong storage that says so.
+        Ok(None) => {
+            let query = "UPDATE databases SET
+                                kept_problem = CASE WHEN good_backup_at IS NOT NULL THEN $2 END,
+                                kept_problem_since = CASE WHEN good_backup_at IS NOT NULL
+                                    THEN coalesce(kept_problem_since, now()) END
+                         WHERE id = $1";
+            client.execute(query, &[&database, &NONE_LEFT]).await?;
         }
         Err(problem) => {
             let query = "UPDATE databases SET kept_problem = $2,
@@ -254,6 +285,13 @@ async fn note_good(
             client.execute(query, &[&database, &problem]).await?;
         }
     }
+    Ok(())
+}
+
+/// Remembers that a database has a backup, however good that is.
+pub async fn note_known(app: &App, database: Uuid, at: i64) -> anyhow::Result<()> {
+    let client = app.postgres.get().await?;
+    client.execute(KNOWN, &[&database, &at]).await?;
     Ok(())
 }
 
@@ -409,8 +447,23 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
     }
     .await;
     remove(&packed)?;
-    let Stored { name, bytes, .. } = sent?;
+    let Stored {
+        name, bytes, at, ..
+    } = sent?;
     println!("Backed up {bytes} bytes as {name}");
+    let noted = async {
+        let postgres =
+            db::connect(&config.database_url, config.database_ca_file.as_deref()).await?;
+        postgres
+            .get()
+            .await?
+            .execute(KNOWN, &[&database, &at])
+            .await?;
+        anyhow::Ok(())
+    };
+    if let Err(error) = noted.await {
+        println!("Postgres couldn't be told about it, which changes nothing: {error:#}");
+    }
     Ok(())
 }
 
@@ -669,6 +722,8 @@ pub enum Trouble {
     Refused(String),
     /// The storage answers, but doesn't have this one.
     Missing,
+    /// It answers what can't be true.
+    Wrong(String),
 }
 
 impl Trouble {
@@ -694,7 +749,7 @@ impl Trouble {
 impl std::fmt::Display for Trouble {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unreachable(text) | Self::Refused(text) => f.write_str(text),
+            Self::Unreachable(text) | Self::Refused(text) | Self::Wrong(text) => f.write_str(text),
             Self::Missing => f.write_str("the storage doesn't have it"),
         }
     }
@@ -738,7 +793,7 @@ impl Kind {
     }
 }
 
-/// Before the time at which a good backup was stored again.
+/// Before the time at which a backup was stored again.
 const AGAIN: &str = ".again-";
 
 /// A backup in the storage.
@@ -759,11 +814,12 @@ impl Stored {
     pub fn read(name: &str, bytes: u64) -> Option<Self> {
         let (time, mark) = name.split_at_checked(name.find('.').unwrap_or(name.len()))?;
         let at = read_stamp(time)?;
-        let kinds = [Kind::Whole, Kind::Damaged, Kind::Broken, Kind::Unchecked];
-        let (kind, stored_at) = match mark.strip_prefix(AGAIN) {
-            Some(again) => (Kind::Whole, read_stamp(again)?),
-            None => (kinds.into_iter().find(|kind| kind.mark() == mark)?, at),
+        let (mark, stored_at) = match mark.split_once(AGAIN) {
+            Some((mark, again)) => (mark, read_stamp(again)?),
+            None => (mark, at),
         };
+        let kinds = [Kind::Whole, Kind::Damaged, Kind::Broken, Kind::Unchecked];
+        let kind = kinds.into_iter().find(|kind| kind.mark() == mark)?;
         Some(Self {
             name: name.to_owned(),
             at,
@@ -775,7 +831,12 @@ impl Stored {
 
     /// The name for another copy of it.
     fn again(&self, now: i64) -> String {
-        format!("{}{AGAIN}{}", stamp(self.at), stamp(now))
+        format!(
+            "{}{}{AGAIN}{}",
+            stamp(self.at),
+            self.kind.mark(),
+            stamp(now)
+        )
     }
 }
 
@@ -811,6 +872,11 @@ pub async fn list(
             let text = "what answers at BACKUP_URL isn't a storage that speaks S3";
             return Err(Trouble::Refused(text.to_owned()));
         }
+        // What is missing at its end must not look as if it didn't exist.
+        if !page.contains("</ListBucketResult>") {
+            let text = "the list of the storage ends in the middle";
+            return Err(Trouble::Wrong(text.to_owned()));
+        }
         found.extend(
             between(&page, "<Contents>", "</Contents>").filter_map(|entry| {
                 let name = between(entry, "<Key>", "</Key>").next()?;
@@ -819,9 +885,13 @@ pub async fn list(
                 Stored::read(name, bytes)
             }),
         );
-        let last = between(&page, "<Key>", "</Key>").last().unwrap_or("");
-        if !page.contains("<IsTruncated>true</IsTruncated>") || last <= after.as_str() {
+        if !page.contains("<IsTruncated>true</IsTruncated>") {
             break;
+        }
+        let last = between(&page, "<Key>", "</Key>").last().unwrap_or("");
+        if last <= after.as_str() {
+            let text = "the storage says that its list goes on, but not where";
+            return Err(Trouble::Wrong(text.to_owned()));
         }
         after = last.to_owned();
     }
@@ -1150,6 +1220,14 @@ mod tests {
         assert_eq!(again.name, format!("{monday}.again-{friday}"));
         assert_eq!((again.kind, again.at), (Kind::Whole, read(&monday).at));
         assert_eq!(again.stored_at, read(&friday).at);
+        // One that isn't good stays what it is.
+        let again = read(&read(&format!("{monday}.damaged")).again(again.stored_at));
+        assert_eq!(again.name, format!("{monday}.damaged.again-{friday}"));
+        assert_eq!(
+            (again.kind, again.stored_at),
+            (Kind::Damaged, read(&friday).at)
+        );
+        let again = read(&read(&monday).again(again.stored_at));
         // Stored once more, the name doesn't grow.
         assert_eq!(again.again(again.stored_at).len(), again.name.len());
         for wrong in [

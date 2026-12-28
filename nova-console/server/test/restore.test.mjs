@@ -248,7 +248,7 @@ test("a storage that refuses is told apart, and its owner can start empty", asyn
   assert.equal((await ask("DELETE", `/databases/${deleted.id}`)).status, 204);
   cookie = database.cookie;
   assert.match((await until("a problem", async () => (await about(database)).problem)), /correct its settings/);
-  assert.match(log, /the storage refuses the console/);
+  await until("the reason", () => /the storage refuses the console/.test(log));
   assert.equal((await ask("POST", `/databases/${database.id}/start-empty`)).status, 204);
   await running(database);
   assert.equal((await about(database)).loss.restored_from, null);
@@ -259,6 +259,62 @@ test("a storage that refuses is told apart, and its owner can start empty", asyn
   assert.deepEqual(await valuesIn(database), [7]);
   assert.ok(storage.files.has(`backups/${database.id}/${backup}.nbk`));
   assert.ok(!existsSync(folderOf(deleted)));
+});
+
+test("a database that had a backup waits for it, whatever the storage says", async () => {
+  const databases = [await databaseOf("one", 1), await databaseOf("two", 2), await databaseOf("three", 3)];
+  await stopConsole();
+  for (const database of databases) await backUp(database);
+  const problemOf = async (database) => {
+    cookie = database.cookie;
+    return until("a problem", async () => (await about(database)).problem);
+  };
+  const comeBack = async () => {
+    for (const [index, database] of databases.entries()) {
+      cookie = database.cookie;
+      await running(database);
+      assert.deepEqual(await valuesIn(database), [index + 1]);
+      assert.equal(typeof (await about(database)).loss.restored_from, "number");
+    }
+    await stopConsole();
+    lose(...databases);
+  };
+  lose(...databases);
+
+  // Another storage, which is there and has nothing. The log says it once, and not for each database.
+  const other = await fakeStorage(4484, SECRET, withBackups.BACKUP_BUCKET);
+  await startConsole({ ...withBackups, BACKUP_URL: "http://127.0.0.1:4484" });
+  for (const database of databases) assert.match(await problemOf(database), /has no backup of this database, although there was one/);
+  const told = () => log.split("\n").filter((line) => line.includes("databases wait for their backups"));
+  await until("the reason", () => told().length > 0);
+  // Long enough for another attempt of each.
+  await sleep(6000);
+  assert.equal(told().length, 1, log);
+  assert.match(told()[0], /databases=3 .*BACKUP_URL or BACKUP_BUCKET may name another storage/);
+  assert.ok(databases.every((database) => !existsSync(folderOf(database))));
+  await stopConsole();
+  other.close();
+
+  // No storage at all.
+  await startConsole({});
+  assert.match(await problemOf(databases[0]), /no storage for backups at the moment/);
+  assert.equal((await ask("GET", `/databases/${databases[0].id}`)).body.state, "restoring");
+  await stopConsole();
+
+  // Lists that can't be right. Once they are, the databases come back by themselves.
+  for (const mode of ["lacking", "cut"]) {
+    storage.mode = mode;
+    await startConsole();
+    for (const database of databases) assert.match(await problemOf(database), /gives wrong answers at the moment/);
+    storage.mode = "normal";
+    await comeBack();
+  }
+  // Whoever doesn't want to wait can still start without the backup.
+  await startConsole({});
+  await problemOf(databases[2]);
+  assert.equal((await ask("POST", `/databases/${databases[2].id}/start-empty`)).status, 204);
+  await running(databases[2]);
+  assert.deepEqual(await valuesIn(databases[2]), []);
 });
 
 test("backups that nobody can read don't start a database empty", async () => {
@@ -335,7 +391,8 @@ test("a backup that doesn't fit leaves nothing behind, and the other databases g
     });
     assert.equal(state, "restoring");
     assert.match(problem, /enough free space/);
-    assert.match(log, new RegExp(`the disk has ${free} left`));
+    // The other one may have taken some of it at that moment.
+    await until("the reason", () => /it needs \d+ bytes, and the disk has \d+ left/.test(log));
     assert.equal(storage.asked.some((asked) => asked.includes(`${backup}.nbk`)), isFetched);
     // One that is running isn't touched by any of this, and one that fits comes back.
     cookie = kept.cookie;

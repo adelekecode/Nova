@@ -68,7 +68,7 @@ it's done, `https://api.<your domain>/health` answers `ok`.
 The names, keys, dashboards, and alerts of the databases are in Postgres, so they are all there on the VPS, but the points
 aren't. If the server at Railway made backups, and the VPS has the same `BACKUP_` settings **before its first start**, each
 database comes back from its last one by itself. Points that were written after that backup are missing, and its owner
-is told so. Without the settings, all of them start empty.
+is told so. Without the settings, those that had a backup wait for it, and the others start empty.
 
 ## Backups
 
@@ -85,7 +85,8 @@ encrypted on the same machine, and sent as `backups/<database id>/<date>.nbk`.
 - **The last good one stays.** The rules of the bucket don't know whether a backup is any good. So on each night on which
   a database is damaged, doesn't start, is stopped, or can't be backed up, the server looks at its last backup from
   before that. Every 3 days it stores that one again under another name, so that it doesn't get too old. This ends on the
-  night on which the database is whole again, or when it is deleted.
+  night on which the database is whole again, or when it is deleted. For a database that is lost and waits for its
+  backup, it does the same with the newest one if none is good.
 - **The admin site tells you.** Its first page names damaged and lost databases, last good backups that the server
   couldn't look after, nights with failures, and when the last night ended more than 36 hours ago.
 
@@ -141,7 +142,10 @@ when it is. Those of a database that didn't start come last, after all others. P
 - If the storage can't be reached, the server keeps trying, without an end. The owner can choose **Start empty** instead.
 - If the storage refuses the server, or no backup can be read, a setting is wrong. The log says so. Correct it, and start
   the server again.
-- Without any backup, or without the `BACKUP_` settings, the database starts empty, and the owner is told.
+- A database that ever had a backup never starts empty by itself. If the storage says that it has none, or if the
+  `BACKUP_` settings are missing, the database waits, and the server keeps looking. That is mostly a wrong setting, so the
+  log says it once for all databases that wait for the same reason. The admin site has the reason of each.
+- A database that never had a backup starts empty, and the owner is told.
 - The log also names databases whose files are much newer than they are. An earlier deploy probably emptied those, and
   they are left as they are.
 
