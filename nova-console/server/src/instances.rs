@@ -560,29 +560,33 @@ impl Instances {
         join_all(ids.into_iter().map(|id| self.stop(id))).await;
     }
 
-    /// Stops a database and deletes all its data, also what a restore by hand left next to it.
+    /// Stops a database and deletes all its data, also what a restore by hand left next to it. If only such a rest can't
+    /// be deleted, the database is deleted all the same, and the next start of the console names what is left.
     pub async fn delete(&self, id: Uuid) -> io::Result<()> {
         // So that no backup comes back for it.
         lock(&self.lost).remove(&id);
         self.stop(id).await;
         let (root, own) = (self.root.clone(), format!("{id}."));
         let removed = tokio::task::spawn_blocking(move || {
-            for entry in std::fs::read_dir(root)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                if name.to_string_lossy().starts_with(&own) {
-                    std::fs::remove_dir_all(entry.path())?;
+            for entry in std::fs::read_dir(root)?.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&own)
+                    && let Err(error) = std::fs::remove_dir_all(entry.path())
+                {
+                    warn!(folder = name, %error, "a folder that a restore by hand left can't be deleted with its database");
                 }
             }
             io::Result::Ok(())
         });
-        // The database itself goes in any case.
-        let others = removed
+        if let Err(error) = removed
             .await
-            .unwrap_or_else(|error| Err(io::Error::other(error)));
+            .unwrap_or_else(|error| Err(io::Error::other(error)))
+        {
+            warn!(database = %id, %error, "nobody could look for what a restore by hand left");
+        }
         match tokio::fs::remove_dir_all(self.directory(id)).await {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-            _ => others,
+            _ => Ok(()),
         }
     }
 

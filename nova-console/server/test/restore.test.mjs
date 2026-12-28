@@ -7,10 +7,10 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { after, before, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -293,12 +293,20 @@ test("nothing is done by hand to a database that is running", async () => {
   // Deleting a database takes what the restores left next to it. What belongs to none is only told.
   const stranger = "11111111-2222-3333-4444-555555555555";
   mkdirSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`));
+  // One that can't be deleted doesn't keep the database from being deleted.
+  const stuck = join(folders, `${database.id}.before-2026-12-14T03-00-00Z`);
+  mkdirSync(join(stuck, "data"), { recursive: true });
+  writeFileSync(join(stuck, "data", "RULES"), "");
+  chmodSync(join(stuck, "data"), 0);
   assert.equal((await ask("DELETE", `/databases/${database.id}`)).status, 204);
-  assert.deepEqual(readdirSync(folders).filter((name) => name.startsWith(database.id)), []);
+  assert.deepEqual(readdirSync(folders).filter((name) => name.startsWith(database.id)), [basename(stuck)]);
   assert.doesNotMatch(log, /that Postgres doesn't know/);
   await stopConsole();
   await startConsole();
-  assert.match(log, new RegExp(`that Postgres doesn't know.*${stranger}`));
+  const told = log.split("\n").find((line) => line.includes("that Postgres doesn't know"));
+  assert.ok(told.includes(stranger) && told.includes(basename(stuck)), told);
+  chmodSync(join(stuck, "data"), 0o700);
+  rmSync(stuck, { recursive: true });
   assert.ok(existsSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`)));
   rmSync(join(folders, `${stranger}.before-2026-12-15T03-00-00Z`), { recursive: true });
 });

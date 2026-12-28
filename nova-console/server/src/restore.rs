@@ -172,7 +172,13 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
     let root = app.instances.root().to_owned();
     // Whatever an earlier server was busy with when it ended.
     let staging = root.join(".backups");
-    blocking(move || remove(&staging)).await?;
+    if let Err(error) = blocking(move || remove(&staging)).await {
+        // Each backup and each restore removes its own rest once more before it begins.
+        warn!(
+            error = format!("{error:#}"),
+            "what earlier backups and restores left can't be removed"
+        );
+    }
     let client = app.postgres.get().await?;
     let rows = client
         .query(
@@ -185,21 +191,28 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
         .await?;
     drop(client);
     let known: Vec<Uuid> = rows.iter().map(|row| row.get(0)).collect();
-    let strangers = blocking({
+    let (unfinished, strangers) = blocking({
         let root = root.clone();
         move || {
-            finish_by_hand(&root, &known)?;
-            without_database(&root, &known)
+            Ok((
+                finish_by_hand(&root, &known),
+                without_database(&root, &known),
+            ))
         }
-    });
+    })
+    .await?;
     // Only told, as it can also be Postgres that lacks something.
-    let strangers = strangers.await?;
-    if !strangers.is_empty() {
-        warn!(
+    match strangers {
+        Ok(strangers) if strangers.is_empty() => {}
+        Ok(strangers) => warn!(
             folders = strangers.join(", "),
             "these folders have data of databases that Postgres doesn't know. They are left as they are. If those were \
              deleted, delete the folders too"
-        );
+        ),
+        Err(error) => warn!(
+            error = format!("{error:#}"),
+            "nobody could look for folders without a database"
+        ),
     }
     let mut lost = Vec::new();
     for row in rows {
@@ -207,7 +220,10 @@ pub async fn find_lost(app: &App) -> anyhow::Result<Vec<Uuid>> {
         let (age, is_known): (i64, bool) = (row.get(2), row.get(3));
         let folder = root.join(id.to_string());
         match fs::metadata(&folder) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound && age > YOUNG => {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && (age > YOUNG || unfinished.contains(&id)) =>
+            {
                 app.instances.set_lost(id);
                 lost.push(id);
             }
@@ -256,16 +272,34 @@ fn chosen(root: &Path, id: Uuid) -> PathBuf {
     root.join(format!("{id}.chosen"))
 }
 
-/// Ends restores by hand that were interrupted at their last step, when the folder from before was away already.
-fn finish_by_hand(root: &Path, known: &[Uuid]) -> anyhow::Result<()> {
+/// Ends restores by hand that were interrupted at one of their last steps. Returns the databases for which that failed.
+/// Those of them that have no folder wait, and it is tried again.
+fn finish_by_hand(root: &Path, known: &[Uuid]) -> Vec<Uuid> {
+    let mut unfinished = Vec::new();
     for id in known {
-        let (from, to) = (chosen(root, *id), root.join(id.to_string()));
-        if from.is_dir() && !to.exists() {
-            fs::rename(&from, &to)?;
-            File::open(root)?.sync_all()?;
-            warn!(database = %id, "a restore by hand was interrupted at its end, and is finished now");
+        if let Err(error) = finish_one_by_hand(root, *id) {
+            warn!(database = %id, error = format!("{error:#}"), "a restore by hand was interrupted, and can't be finished or undone");
+            unfinished.push(*id);
         }
     }
+    unfinished
+}
+
+fn finish_one_by_hand(root: &Path, id: Uuid) -> anyhow::Result<()> {
+    let (from, to) = (chosen(root, id), root.join(id.to_string()));
+    if !from.is_dir() {
+        return Ok(());
+    }
+    if !to.exists() {
+        fs::rename(&from, &to)?;
+        File::open(root)?.sync_all()?;
+        warn!(database = %id, "a restore by hand was interrupted at its end, and is finished now");
+        return Ok(());
+    }
+    // The restore holds the database for as long as it works, and then this isn't a rest.
+    let _held = backup::hold(&to)?;
+    remove(&from)?;
+    warn!(database = %id, "a restore by hand was interrupted before it changed the database, which stays as it was. What was ready for it is removed");
     Ok(())
 }
 
@@ -416,8 +450,13 @@ async fn restore_or_empty(
     is_kept: bool,
     doubts: &mut Doubts,
 ) -> Result<(), Problem> {
-    // Somebody has put a backup there by hand meanwhile.
+    // One that somebody chose by hand comes before the newest.
     let folder = app.instances.root().join(id.to_string());
+    if !tokio::fs::try_exists(&folder).await.unwrap_or(false) {
+        let root = app.instances.root().to_owned();
+        blocking(move || finish_one_by_hand(&root, id)).await?;
+    }
+    // Somebody has put a backup there by hand meanwhile.
     if tokio::fs::try_exists(&folder).await.unwrap_or(false) {
         app.instances.settle(id, async |_| Ok(())).await?;
         return Ok(());
@@ -809,7 +848,12 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
         fs::rename(&target, &kept)?;
         println!("The database as it was is in {}", kept.display());
     }
-    fs::rename(&chosen, &target)?;
+    if let Err(error) = fs::rename(&chosen, &target) {
+        // A console that waits for this database can have done it already.
+        if chosen.exists() || !target.is_dir() {
+            return Err(error.into());
+        }
+    }
     File::open(root)?.sync_all()?;
     staging.clear().await;
     // Only so that nobody takes it for an emptied one later.
@@ -827,4 +871,43 @@ pub async fn by_hand(arguments: &[String]) -> anyhow::Result<()> {
     }
     println!("Restored. Start the console again.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_interrupted_restore_by_hand_doesnt_hold_up_the_others() {
+        let root = std::env::temp_dir().join(format!("nova-by-hand-{}", Uuid::new_v4()));
+        let [finished, untouched, stuck, last] = [(); 4].map(|()| Uuid::new_v4());
+        let own = |id: Uuid| root.join(id.to_string());
+        let put = |folder: PathBuf, text: &str| {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("RULES"), text).unwrap();
+        };
+        for id in [finished, untouched, stuck, last] {
+            put(chosen(&root, id), "chosen");
+        }
+        put(own(untouched), "before");
+        // Nothing is there, and still no folder can get this name.
+        std::os::unix::fs::symlink(root.join("nowhere"), own(stuck)).unwrap();
+
+        let left = finish_by_hand(&root, &[finished, untouched, stuck, last]);
+        assert_eq!(left, [stuck]);
+        let read = |id: Uuid| fs::read_to_string(own(id).join("RULES")).unwrap();
+        assert_eq!(
+            [finished, untouched, last].map(read),
+            ["chosen", "before", "chosen"]
+        );
+        for id in [finished, untouched, last] {
+            assert!(!chosen(&root, id).exists());
+        }
+        // It is still there for the next attempt.
+        assert!(chosen(&root, stuck).is_dir());
+        fs::remove_file(own(stuck)).unwrap();
+        finish_one_by_hand(&root, stuck).unwrap();
+        assert_eq!(read(stuck), "chosen");
+        fs::remove_dir_all(root).unwrap();
+    }
 }
