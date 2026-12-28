@@ -19,8 +19,8 @@ use super::{
     roller::SEGMENTS_PER_ROUND,
 };
 use crate::{
-    Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, Origin, PreparedWrite,
-    RestoreOptions, Shared,
+    Durability, Engine, EngineError, EngineLimits, EngineOptions, IndexLimits, Origin,
+    PreparedWrite, RestoreOptions, Shared,
     checkpoint::{Stage, tests::copy_at_one_moment},
     disk::tests::LIMITS,
     merge_policy::FAN_OUT,
@@ -337,6 +337,104 @@ fn points_wait_while_the_rollup_is_held_up() {
     assert_eq!(values(&engine, "cpu:1m:count"), [(START, 4.0)]);
     roll(&engine);
     assert_eq!(engine.status().rollup_failure, None);
+}
+
+/// The disk can take long to make values durable. Writes don't wait for that, since a round doesn't hold the log then.
+#[test]
+fn a_round_makes_its_values_durable_while_writes_go_on() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        durability: Durability::Fast,
+        ..forever()
+    };
+    let shared = Arc::new(OnceLock::<Weak<Shared>>::new());
+    let (free, held) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let call = {
+        let (shared, free, held) = (Arc::clone(&shared), Arc::clone(&free), Arc::clone(&held));
+        move |stage| {
+            let is_rollup = std::thread::current().name() == Some("nova-rollup");
+            if stage == Stage::LogSync
+                && is_rollup
+                && let Some(shared) = shared.get().and_then(Weak::upgrade)
+            {
+                // Others can hold the log for a moment.
+                let is_free = (0..1_000).any(|_| {
+                    let is_free = shared.try_lock_log().is_some();
+                    if !is_free {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    is_free
+                });
+                let count = if is_free { &free } else { &held };
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    shared.set(Arc::downgrade(&engine.shared)).unwrap();
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    // The thread that synchronizes the log can be faster now and then, but not each time.
+    for _ in 0..5 {
+        let now = setup.clock.now().wall;
+        write(&engine, "cpu", (0..4).map(|point| now + point));
+        settle(&setup, &engine);
+    }
+    assert!(!values(&engine, "cpu:1m:count").is_empty());
+    assert!(free.load(Ordering::SeqCst) > 0);
+    assert_eq!(held.load(Ordering::SeqCst), 0);
+}
+
+/// A round that finds the disk failing refuses the next write, as if that write had found it.
+#[test]
+fn writes_are_refused_after_a_round_found_the_disk_failing() {
+    let directory = tempdir().unwrap();
+    let setup = Setup {
+        durability: Durability::Fast,
+        ..forever()
+    };
+    let (is_armed, is_broken) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let call = {
+        let (is_armed, is_broken) = (Arc::clone(&is_armed), Arc::clone(&is_broken));
+        move |stage| {
+            let is_rollup = std::thread::current().name() == Some("nova-rollup");
+            if stage == Stage::LogSync && is_rollup && is_armed.load(Ordering::SeqCst) {
+                is_broken.store(true, Ordering::SeqCst);
+            }
+            // From then on for everyone, also for the new log that writes need after the failure.
+            if matches!(stage, Stage::LogSync | Stage::LogCreating)
+                && is_broken.load(Ordering::SeqCst)
+            {
+                return Err(io::Error::other("the disk fails"));
+            }
+            Ok(())
+        }
+    };
+    let engine = setup.open_with(directory.path(), call);
+    engine.set_rollup(rollup("cpu", MINUTE)).unwrap();
+    let mut points = 0;
+    // The thread that synchronizes the log can be faster than a round, which then has nothing to do.
+    while !is_broken.load(Ordering::SeqCst) {
+        assert!(points < 200);
+        let now = setup.clock.now().wall;
+        write(&engine, "cpu", (0..4).map(|point| now + point));
+        points += 4;
+        settle(&setup, &engine);
+    }
+    let late = (key("cpu"), Point::new(setup.clock.now().wall, 1.0));
+    let refused = engine.write_batch([late.clone()]).unwrap_err();
+    assert!(refused.to_string().contains("the disk fails"), "{refused}");
+
+    is_armed.store(false, Ordering::SeqCst);
+    is_broken.store(false, Ordering::SeqCst);
+    engine.write_batch([late]).unwrap();
+    settle(&setup, &engine);
+    let counts = values(&engine, "cpu:1m:count");
+    let counted: f64 = counts.iter().map(|(_, count)| count).sum();
+    assert!((counted - f64::from(points + 1)).abs() < 0.5, "{counts:?}");
 }
 
 #[test]

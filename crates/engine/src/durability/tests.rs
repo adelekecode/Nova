@@ -1477,3 +1477,160 @@ fn a_failed_synchronization_of_the_log_before_holds_writes_until_its_points_are_
     let engine = Engine::open_with_limits(copy.path(), limits(100)).unwrap();
     assert_eq!(timestamps(&engine), [0, 1, 2]);
 }
+
+/// Values of rollups have to be durable before the manifest says so. A write at the same time doesn't wait for that, and
+/// what it adds isn't promised.
+#[test]
+fn a_synchronization_beside_writes_covers_what_came_before_it() {
+    let directory = tempdir().unwrap();
+    let (holding, release, syncing) = holding_values();
+    let options = options(Durability::Fast, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, holding).unwrap();
+    write(&engine, 0).unwrap();
+    let written = engine.shared.lock_log().wal.bytes();
+    let values = sync_values(&engine);
+    wait_until("the synchronization", || syncing.load(SeqCst));
+    // This would never return if the log was held.
+    write(&engine, 1).unwrap();
+    assert!(!values.is_finished());
+    drop(release);
+    values.join().unwrap().unwrap();
+    let syncer = engine.shared.lock_log().wal.syncer();
+    assert!(syncer.synced_bytes() >= written);
+    // The write that came meanwhile still counts as unsynced, whether the disk has it or not.
+    assert!(engine.shared.lock_unsynced().oldest().is_some());
+}
+
+/// Whoever waits for values to be durable learns of a failure, and so does the next write, which begins a new log.
+#[test]
+fn a_synchronization_beside_writes_that_fails_says_so() {
+    let directory = tempdir().unwrap();
+    let failing = Arc::new(AtomicBool::new(false));
+    let fails = Arc::clone(&failing);
+    let fail = hook(move |stage| match stage {
+        Stage::LogSync if fails.load(SeqCst) => Err(Error::other("injected failure")),
+        _ => Ok(()),
+    });
+    let options = options(Durability::Fast, 100, NEVER);
+    let engine = Engine::open_with_hook(directory.path(), options, fail).unwrap();
+    write(&engine, 0).unwrap();
+    let before = engine.wal_path();
+    failing.store(true, SeqCst);
+    let error = engine.shared.sync_beside_writes(true).unwrap_err();
+    assert!(error.to_string().contains("injected failure"), "{error}");
+    assert!(engine.shared.lock_log().is_suspect);
+    engine.shared.sync_beside_writes(true).unwrap_err();
+
+    failing.store(false, SeqCst);
+    engine.shared.sync_beside_writes(true).unwrap();
+    assert_ne!(engine.wal_path(), before);
+    write(&engine, 1).unwrap();
+    assert_eq!(timestamps(&engine), [0, 1]);
+}
+
+/// The background thread notes in the log how far it is durable. That note is no reason to synchronize again.
+#[test]
+fn a_database_without_writes_is_not_synchronized_again_and_again() {
+    let directory = tempdir().unwrap();
+    let syncs = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&syncs);
+    let count = hook(move |stage| {
+        counted.fetch_add(usize::from(stage == Stage::LogSync), SeqCst);
+        Ok(())
+    });
+    let options = options(Durability::Fast, 100, Duration::from_millis(10));
+    let engine = Engine::open_with_hook(directory.path(), options, count).unwrap();
+    write(&engine, 0).unwrap();
+    wait_until("the synchronization", || {
+        engine.shared.lock_unsynced().oldest().is_none()
+    });
+    let before = syncs.load(SeqCst);
+    // The background thread looks every five milliseconds.
+    thread::sleep(Duration::from_millis(300));
+    let after = syncs.load(SeqCst);
+    assert!(after <= before + 1, "{before} and then {after}");
+}
+
+/// Returns a hook that holds synchronizations on a thread named `values` until the sender is dropped, and whether one
+/// is held.
+fn holding_values() -> (Hook, mpsc::Sender<()>, Arc<AtomicBool>) {
+    let (release, held) = mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let syncing = Arc::new(AtomicBool::new(false));
+    let is_syncing = Arc::clone(&syncing);
+    let holding = hook(move |stage| {
+        if stage == Stage::LogSync && thread::current().name() == Some("values") {
+            is_syncing.store(true, SeqCst);
+            let _ = held.lock().unwrap().recv();
+        }
+        Ok(())
+    });
+    (holding, release, syncing)
+}
+
+/// Synchronizes as a round of a rollup does, on a thread of that name.
+fn sync_values(engine: &Engine) -> thread::JoinHandle<Result<(), nova_storage::WalError>> {
+    let shared = Arc::clone(&engine.shared);
+    let values = thread::Builder::new().name("values".into());
+    values
+        .spawn(move || shared.sync_beside_writes(true))
+        .unwrap()
+}
+
+/// A write that waits for the disk makes its own record durable. A synchronization that began before it says nothing
+/// about it, and neither does its end.
+#[test]
+fn a_write_that_waits_for_the_disk_doesnt_count_an_earlier_synchronization() {
+    for durability in [Durability::Group, Durability::Always] {
+        let directory = tempdir().unwrap();
+        let (holding, release, syncing) = holding_values();
+        let options = options(durability, 100, NEVER);
+        let engine = Engine::open_with_hook(directory.path(), options, holding).unwrap();
+        write(&engine, 0).unwrap();
+        // Only a mark can be at the end without being durable in these modes.
+        engine.shared.mark_log(&mut engine.shared.lock_log());
+        assert!(engine.shared.lock_log().wal.has_unsynced_end());
+        let values = sync_values(&engine);
+        wait_until("the synchronization", || syncing.load(SeqCst));
+
+        write(&engine, 1).unwrap();
+        assert!(!values.is_finished());
+        assert!(!engine.shared.lock_log().wal.has_unsynced_end());
+        drop(release);
+        values.join().unwrap().unwrap();
+        assert!(!engine.shared.lock_log().wal.has_unsynced_end());
+    }
+}
+
+/// Replicas get only what is durable, in the order of the log, however the log was synchronized.
+#[test]
+fn replicas_get_values_once_they_are_durable_and_in_order() {
+    use crate::replication::tests::changes_after;
+
+    let directory = tempdir().unwrap();
+    let (holding, release, syncing) = holding_values();
+    let options = EngineOptions {
+        replication: Some(crate::ReplicationOptions {
+            stream: [7; 16],
+            term: (1, [1; 16]),
+            start: 0,
+            keep_log_bytes: 1 << 30,
+        }),
+        ..options(Durability::Fast, 100, NEVER)
+    };
+    let engine = Engine::open_with_hook(directory.path(), options, holding).unwrap();
+    write(&engine, 0).unwrap();
+    let values = sync_values(&engine);
+    wait_until("the synchronization", || syncing.load(SeqCst));
+    write(&engine, 1).unwrap();
+    assert!(changes_after(&engine, 0).is_empty());
+    drop(release);
+    values.join().unwrap().unwrap();
+    let sent = changes_after(&engine, 0);
+    assert!(!sent.is_empty());
+
+    engine.flush().unwrap();
+    let all = changes_after(&engine, 0);
+    assert_eq!(all.len(), 2);
+    assert_eq!(sent, all[..sent.len()]);
+}

@@ -8,7 +8,7 @@ use std::{
     ops::{Deref, DerefMut},
     str::FromStr,
     sync::{
-        Arc, MutexGuard,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -122,6 +122,8 @@ pub struct Busy {
     base: Instant,
     /// For each [`Waiter`], microseconds after `base`, plus 1, when its wait began. 0 while it doesn't wait.
     since: [AtomicU64; 5],
+    /// Locked during [`Shared::sync_beside_writes`], before the log, so that only one thread is [`Waiter::Syncer`].
+    syncing: Mutex<()>,
     /// How long the longest wait lasted that [`Busy::waited`] reports by itself, in microseconds.
     #[cfg(test)]
     longest: AtomicU64,
@@ -132,7 +134,7 @@ pub struct Busy {
 pub enum Waiter {
     /// A store or synchronization of the log while it is locked.
     Log,
-    /// The background thread's synchronization, which doesn't keep the log locked.
+    /// A synchronization by a background thread, which doesn't keep the log locked.
     Syncer,
     /// The thread that holds the log, for another thread, such as for room in memory.
     Blocked,
@@ -147,6 +149,7 @@ impl Default for Busy {
         Self {
             base: Instant::now(),
             since: Default::default(),
+            syncing: Mutex::default(),
             #[cfg(test)]
             longest: AtomicU64::new(0),
         }
@@ -569,8 +572,17 @@ impl Shared {
         Ok(())
     }
 
-    /// Synchronizes the log without keeping it locked, so that writes can go on.
-    fn sync_in_background(&self) {
+    /// Makes everything durable that the log had before this call, without keeping the log locked, so that writes go on
+    /// meanwhile. Only for threads that no write waits for. A failure is noted, so the next write tries again.
+    ///
+    /// With `is_for_values`, that includes a mark at the end, since values that came before the mark for the log before
+    /// count only once that is durable. Otherwise only writes are a reason to synchronize, and a mark follows them. It
+    /// is no reason for the next time, or an idle database would synchronize forever.
+    ///
+    /// Another thread can lock the log and synchronize it at the same time, but only one at a time does it this way.
+    pub fn sync_beside_writes(&self, is_for_values: bool) -> Result<(), WalError> {
+        let syncing = self.busy.syncing.lock();
+        let _syncing = syncing.unwrap_or_else(PoisonError::into_inner);
         // The log before first: the one that takes writes counts as synchronized only after it. A switch can leave
         // another one before the log is locked again.
         let mut log = loop {
@@ -579,15 +591,16 @@ impl Shared {
                 Err(error) => {
                     let result = Err(error);
                     self.finish_sync(&mut self.lock_log(), Instant::now(), &result);
-                    return;
+                    return result;
                 }
             };
             let mut log = self.lock_log();
             if let Some(number) = synced
                 && let Err(error) = self.note_previous(&mut log, number)
             {
-                self.finish_sync(&mut log, Instant::now(), &Err(error));
-                return;
+                let result = Err(error);
+                self.finish_sync(&mut log, Instant::now(), &result);
+                return result;
             }
             if self.lock_previous().is_none() {
                 break log;
@@ -595,11 +608,12 @@ impl Shared {
         };
         if log.is_suspect {
             // This was reported, and is tried again.
-            let _ = self.sync_log(&mut log);
-            return;
+            return self.sync_log(&mut log);
         }
-        if !self.lock_unsynced().start() {
-            return;
+        let has_writes = self.lock_unsynced().start();
+        let has_mark = is_for_values && log.wal.has_unsynced_end();
+        if !has_writes && !has_mark {
+            return Ok(());
         }
         let number = log.number;
         let syncer = log.wal.syncer();
@@ -607,7 +621,11 @@ impl Shared {
 
         let started = Instant::now();
         let waiting = self.busy.wait(Waiter::Syncer);
-        let result = self.reach(Stage::LogSync).and_then(|()| syncer.sync());
+        let result = self
+            .reach(Stage::LogSync)
+            .and_then(|()| syncer.sync())
+            // One at the same time, from a thread that held the log, may have failed, and then this one proves nothing.
+            .and_then(|()| check_previous(&syncer));
         drop(waiting);
         let mut log = self.lock_log();
         // Otherwise the log was synchronized and replaced in the meantime, and its points are moving to
@@ -615,10 +633,11 @@ impl Shared {
         if log.number == number {
             self.finish_sync(&mut log, started, &result);
             // Writes that follow would add it anyway, but there may be none for a while.
-            if result.is_ok() {
+            if result.is_ok() && !is_for_values {
                 self.mark_log(&mut log);
             }
         }
+        result
     }
 
     /// Notes in the log how far it was synchronized, if that changed since the last mark.
@@ -735,7 +754,8 @@ pub fn start_syncer(shared: Arc<Shared>) -> io::Result<JoinHandle<()>> {
         .spawn(move || {
             while !shared.signals.wait_for_stop(period) {
                 if sync {
-                    shared.sync_in_background();
+                    // A failure was reported, and the next write or the next round here tries again.
+                    let _ = shared.sync_beside_writes(false);
                 } else {
                     shared.mark_log(&mut shared.lock_log());
                 }

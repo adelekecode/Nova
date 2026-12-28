@@ -351,9 +351,12 @@ exact, but none of them meets the condition. Parts stay at a fixed 4 MiB, as in 
 
 ### Next step: a new log without waiting
 
-This is a design, not built yet. Today a new log starts with three syncs while writes wait for the lock of the log: the
-old log with its end, the new file with its start, and the directory with its name. Each can wait behind a part of a
-merge on its way to the disk.
+Most of this is built: writes go to the new log while the old one is synchronized through its end, and the marks below
+say when that is done. **Not built yet:** creating log N+1 ahead of time. Two syncs still happen while writes wait for
+the lock of the log: the new file with its start, and the directory with its name. Each can wait behind a part of a
+merge on its way to the disk. Before, the sync of the old log was a third one. The position is part of the start of
+log N+1 for now, and so durable before any write in it. What is said below about a log made ahead, and about a
+position that isn't synchronized, is for that last part.
 
 **What Redis does.** Redis starts a new file of its log only when it rewrites the log. In `openNewIncrAofForAppend` it
 opens the new file without syncing it, writes its list of files with a sync, a rename and a sync of the directory, and
@@ -472,7 +475,7 @@ What the tests found, on branch `log-switch`:
   the failed synchronization would have written, and fails without the change.
 
 Then it is measured as above: the longest wait at 20 MB/s has to get clearly shorter, and fast disks must not get
-slower. It is built on its own branch, and nothing of it is used until both hold.
+slower. The same holds for creating log N+1 ahead of time, before it is used.
 
 ### Reads, and syncs for every write
 

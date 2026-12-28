@@ -659,9 +659,9 @@ impl Shared {
         are_free
     }
 
-    /// Makes the values durable that were written so far.
+    /// Makes the values durable that were written so far. Writes go on meanwhile.
     pub(super) fn sync_values(&self) -> Result<(), Halt> {
-        Ok(self.sync_log(&mut self.lock_log())?)
+        Ok(self.sync_beside_writes(true)?)
     }
 
     /// Records with which segments a rollup is done. Returns false if that isn't possible now, or not worthwhile because
