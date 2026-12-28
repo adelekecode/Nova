@@ -220,7 +220,7 @@ fn segments_share_their_keys() {
         let mut keys = keys.iter();
         Arc::clone(keys.find(|key| ***key == found).unwrap())
     };
-    let mut store = SegmentStore::open_sharing(directory.path(), share).unwrap();
+    let mut store = SegmentStore::open_sharing(directory.path(), nova_types::Keep(share)).unwrap();
     let segments = store.segments().to_vec();
     is_shared(&segments[0], &[0, 1]);
     is_shared(&segments[1], &[1, 2]);

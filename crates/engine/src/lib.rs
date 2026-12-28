@@ -1159,7 +1159,7 @@ impl Engine {
         // the engine does to the logs below, before anyone can rely on them.
         let mut memory = Memory::new(limits.memory);
         let segments = directory.join(SEGMENTS_DIRECTORY_NAME);
-        let mut store = SegmentStore::open_sharing(segments, |key| memory.index.share(key))?;
+        let mut store = SegmentStore::open_sharing(segments, &mut memory.index)?;
         store.require_next(existing);
         rules.get().rollups().check_progress(directory, &store)?;
         let deletions = Deletions::load(directory)?;

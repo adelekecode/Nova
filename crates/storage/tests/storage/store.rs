@@ -5,6 +5,7 @@ use std::{fs, path::Path, sync::Arc};
 use nova_storage::{
     MAX_START_NUMBER, Segment, SegmentStore, StorageError, UnusableTry, segment_version,
 };
+use nova_types::{Keep, SeriesKey};
 use tempfile::tempdir;
 
 use crate::layout::{
@@ -197,13 +198,13 @@ fn missing_files() {
     // The copy of its index still says what it had.
     let index = unusable.index.as_ref().unwrap();
     assert_eq!(index.points(), 1);
-    assert!(store.retry_unusable(Arc::new).is_empty());
+    assert!(store.retry_unusable(Keep(Arc::new)).is_empty());
     assert_eq!(store.unusable().len(), 1);
     // Nothing that is in the manifest is removed.
     store.remove_orphans().unwrap();
 
     fs::rename(directory.path().join("elsewhere"), &segment).unwrap();
-    let [back] = &store.retry_unusable(Arc::new)[..] else {
+    let [back] = &store.retry_unusable(Keep(Arc::new))[..] else {
         panic!("{:?}", store.unusable());
     };
     assert_eq!(back.path(), segment);
@@ -707,8 +708,12 @@ fn segments_opened_again_without_the_store_take_their_places() {
     let (mut store, all) = with_lost(directory.path(), kept.path(), &[0, 1], &[]);
     put_back(kept.path(), &all[1]);
     let reopened = open_again(&store);
-    let back = store.put_reopened(reopened, Arc::new);
+    // It keeps the keys that are shared, which are known only once the store is had again.
+    let known = Arc::new(key("cpu.usage", &[]));
+    let back = store.put_reopened(reopened, Keep(|_: SeriesKey| Arc::clone(&known)));
     assert_eq!(paths(&back), [all[1].as_path()]);
+    let series = back[0].get(&known).unwrap();
+    assert!(Arc::ptr_eq(series.shared_key(), &known));
     assert_eq!(
         paths(store.segments()),
         [all[1].as_path(), all[2].as_path()]
@@ -720,7 +725,7 @@ fn segments_opened_again_without_the_store_take_their_places() {
     assert!(matches!(&still.error, StorageError::MissingSegment(path) if *path == all[0]));
     put_back(kept.path(), &all[0]);
     let reopened = open_again(&store);
-    assert_eq!(store.put_reopened(reopened, Arc::new).len(), 1);
+    assert_eq!(store.put_reopened(reopened, Keep(Arc::new)).len(), 1);
     assert_eq!(
         paths(store.segments()),
         [&all[0], &all[1], &all[2]].map(|path| path.as_path())
@@ -739,7 +744,7 @@ fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tri
     let reopened = open_again(&store);
     let index = Arc::clone(store.unusable()[0].index.as_ref().unwrap());
     store.remove(&[index]).unwrap();
-    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert!(store.put_reopened(reopened, Keep(Arc::new)).is_empty());
     assert_eq!(
         paths(store.segments()),
         [all[1].as_path(), all[2].as_path()]
@@ -752,7 +757,7 @@ fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tri
     put_back(kept.path(), &all[0]);
     let reopened = open_again(&store);
     store.remove_with_unlisted(&[], &[1]).unwrap();
-    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert!(store.put_reopened(reopened, Keep(Arc::new)).is_empty());
     assert_eq!(
         paths(store.segments()),
         [all[1].as_path(), all[2].as_path()]
@@ -764,11 +769,11 @@ fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tri
     let (mut store, all) = with_lost(directory.path(), kept.path(), &[0], &[]);
     put_back(kept.path(), &all[0]);
     let reopened = open_again(&store);
-    let [again] = &store.retry_unusable(Arc::new)[..] else {
+    let [again] = &store.retry_unusable(Keep(Arc::new))[..] else {
         panic!("{:?}", store.unusable());
     };
     let again = Arc::clone(again);
-    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert!(store.put_reopened(reopened, Keep(Arc::new)).is_empty());
     assert_eq!(
         paths(store.segments()),
         [&all[0], &all[1], &all[2]].map(|path| path.as_path())
@@ -785,7 +790,7 @@ fn a_segment_opened_again_goes_in_place_only_if_it_is_still_the_one_that_was_tri
     ];
     assert!(store.release(&again).unwrap());
     assert!(store.unusable_to_try().is_empty());
-    assert!(store.put_reopened(reopened, Arc::new).is_empty());
+    assert!(store.put_reopened(reopened, Keep(Arc::new)).is_empty());
     assert_eq!(
         paths(store.segments()),
         [all[1].as_path(), all[2].as_path()]
