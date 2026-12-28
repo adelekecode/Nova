@@ -534,6 +534,7 @@ fast they do:
 | `nova_http_body_bytes` of `nova_http_body_limit_bytes` | How much memory [requests over HTTP](HTTP.md#memory-for-requests) hold, for the `part` `bodies` and for the `points` in them. Each has its own limit, which is less while memory is short |
 | `nova_http_bodies_without_room_total` | Requests over HTTP wait for others. Send fewer at once, or smaller ones, and always with `Content-Length` |
 | `nova_http_bodies_refused_total` | Requests over HTTP waited longer than `query_timeout_ms` and got the status 503. Prometheus sends them again, and other programs should too |
+| `nova_http_bodies_too_slow_total` | Bodies of requests over HTTP held their memory for as long as `client_idle_timeout_ms`, or less while memory is short, and hadn't arrived completely although other requests waited for room. They got the status 503 with the code `MEMORY_LIMIT` |
 
 `/status` has the same in the lines `connections`, `connections_over_limit`, `answers_waiting`,
 `request_buffers`, and `http_bodies`. For [users](#users) with limits of their own, there is the same by `user`.

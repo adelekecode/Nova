@@ -16,7 +16,7 @@ use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use nova_metrics::{Counter, Exposition, Gauge, Labels};
 use tokio::{
     sync::{Mutex, Notify},
-    time::{Instant, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 
 use super::{Failure, stream::Progress};
@@ -25,6 +25,8 @@ use crate::{commands::Refusal, connection::Held, pressure::Pressure};
 /// How much memory the bodies of all requests can take together in tests, and how much their points.
 #[cfg(test)]
 pub const MAX_BODIES_BYTES: usize = 8 * 1024 * 1024;
+/// What a body takes before more of it arrived, which is enough for most. It takes the rest once that is full.
+const FIRST_BYTES: usize = 64 * 1024;
 /// How long a client has for a body. Each time that another [`BYTES_PER_SECOND`] arrived, it has a second more.
 const BODY_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const BYTES_PER_SECOND: u32 = 16 * 1024;
@@ -96,6 +98,11 @@ impl RequestMemory {
             "HTTP requests that were refused because they waited too long for that memory.",
             each().map(|(labels, pool)| (labels, pool.0.refused.get())),
         );
+        text.counters(
+            "nova_http_bodies_too_slow",
+            "HTTP requests that were refused because their body held memory for longer than client_idle_timeout_ms while others waited for it.",
+            each().map(|(labels, pool)| (labels, pool.0.too_slow.get())),
+        );
     }
 }
 
@@ -112,12 +119,16 @@ struct Shared {
     freed: Notify,
     /// Held by the first request that waits. The others wait for this, in the order in which they came.
     turn: Mutex<()>,
+    /// Tells bodies that hold memory that a request waits for some.
+    wanted: Notify,
     /// Whether that request found no room and waits.
     waiting: Gauge,
     /// How many requests had to wait.
     without_room: Counter,
     /// How many of them waited too long.
     refused: Counter,
+    /// How many bodies were refused because they took too long to arrive while others waited for their memory.
+    too_slow: Counter,
 }
 
 impl Pool {
@@ -127,9 +138,11 @@ impl Pool {
             used: AtomicUsize::new(0),
             freed: Notify::new(),
             turn: Mutex::new(()),
+            wanted: Notify::new(),
             waiting: Gauge::default(),
             without_room: Counter::default(),
             refused: Counter::default(),
+            too_slow: Counter::default(),
         }))
     }
 
@@ -153,33 +166,87 @@ impl Pool {
         wait: Duration,
         pressure: &Pressure,
     ) -> Result<Room, Failure> {
-        if let Ok(shared) = timeout(wait, self.wait_for(bytes, pressure)).await {
-            return Ok(Room { shared, bytes });
+        let taken = timeout(
+            wait,
+            self.wait_for(bytes, 0, pressure, std::future::pending()),
+        );
+        match taken.await {
+            Ok(Some(shared)) => Ok(Room { shared, bytes }),
+            _ => Err(self.no_room()),
         }
+    }
+
+    /// Makes the room of a body that arrives as large as `bytes`, as [`reserve`](Self::reserve) takes it, also if it
+    /// held the room for too long when it is behind others in line.
+    async fn grow(
+        &self,
+        room: &mut Room,
+        bytes: usize,
+        wait: Duration,
+        patience: &Patience<'_>,
+        pressure: &Pressure,
+    ) -> Result<(), Failure> {
+        let more = bytes.saturating_sub(room.bytes);
+        let behind = self.needed_since(patience.until);
+        match timeout(wait, self.wait_for(more, room.bytes, pressure, behind)).await {
+            Ok(Some(_)) => {
+                room.bytes += more;
+                Ok(())
+            }
+            Ok(None) => Err(patience.too_slow()),
+            Err(_) => Err(self.no_room()),
+        }
+    }
+
+    fn no_room(&self) -> Failure {
         self.0.refused.increment();
         let message = "there is no room for the request, because of those from other clients; try again later";
         let refusal = Refusal::new("MEMORY_LIMIT", message);
-        Err(Failure::unavailable(refusal))
+        Failure::unavailable(refusal)
     }
 
-    /// Returns once the bytes are taken.
-    async fn wait_for(&self, bytes: usize, pressure: &Pressure) -> Arc<Shared> {
+    /// Waits until some time, and then until a request waits for room.
+    async fn needed_since(&self, until: Instant) {
+        sleep_until(until).await;
+        loop {
+            let wanted = self.0.wanted.notified();
+            if self.0.waiting.get() > 0 {
+                return;
+            }
+            wanted.await;
+        }
+    }
+
+    /// Returns once the bytes are taken, besides the `own` that the request holds already, or `None` if `behind` ends
+    /// while the request is behind another that waits.
+    async fn wait_for(
+        &self,
+        bytes: usize,
+        own: usize,
+        pressure: &Pressure,
+        behind: impl Future<Output = ()>,
+    ) -> Option<Arc<Shared>> {
         let Self(shared) = self;
         // One that comes behind a request that waits has to wait as well.
         let is_behind = shared.waiting.get() > 0;
         if is_behind {
             shared.without_room.increment();
         }
-        let _turn = shared.turn.lock().await;
+        // The first in line gives up nothing: the others make room for it.
+        let _turn = tokio::select! {
+            turn = shared.turn.lock() => turn,
+            () = behind => return None,
+        };
         let mut waits = None;
         loop {
             // They notice everything that happens from here on.
             let (freed, changed) = (shared.freed.notified(), pressure.changed());
-            if shared.take(bytes, self.limit(pressure)) {
-                return Arc::clone(shared);
+            if shared.take(bytes, own, self.limit(pressure)) {
+                return Some(Arc::clone(shared));
             }
             if waits.is_none() {
                 waits = Some(shared.waiting.enter());
+                shared.wanted.notify_waiters();
                 if !is_behind {
                     shared.without_room.increment();
                 }
@@ -193,11 +260,12 @@ impl Pool {
 }
 
 impl Shared {
-    /// Returns false, and changes nothing, if there isn't enough room. A single request always has enough.
-    fn take(&self, bytes: usize, limit: usize) -> bool {
+    /// Returns false, and changes nothing, if there isn't enough room. A single request always has enough, so one that
+    /// holds `own` bytes already has enough once they are all that is used.
+    fn take(&self, bytes: usize, own: usize, limit: usize) -> bool {
         let add = |used: usize| {
             let total = used.saturating_add(bytes);
-            (used == 0 || total <= limit).then_some(total)
+            (used <= own || total <= limit).then_some(total)
         };
         self.used.fetch_update(Relaxed, Relaxed, add).is_ok()
     }
@@ -227,6 +295,42 @@ impl Drop for Room {
         self.shared.used.fetch_sub(self.bytes, Relaxed);
         self.shared.freed.notify_waiters();
     }
+}
+
+/// For how long a body may hold memory while it arrives, once others wait for some.
+pub struct Patience<'a> {
+    pool: &'a Pool,
+    /// How long, from when it began.
+    length: Duration,
+    until: Instant,
+}
+
+impl<'a> Patience<'a> {
+    /// From now on, for `patience`.
+    pub fn new(pool: &'a Pool, patience: Duration) -> Self {
+        Self {
+            pool,
+            length: patience,
+            until: Instant::now() + patience,
+        }
+    }
+
+    fn too_slow(&self) -> Failure {
+        self.pool.0.too_slow.increment();
+        let message = format!(
+            "the body didn't arrive completely within {} ms, and others need its memory",
+            self.length.as_millis()
+        );
+        Failure::unavailable(Refusal::new("MEMORY_LIMIT", message))
+    }
+}
+
+/// The room of a body that arrives, which grows to what it may be once more arrived than fits.
+struct Growing<'a> {
+    room: &'a mut Room,
+    most: usize,
+    wait: Duration,
+    pressure: &'a Pressure,
 }
 
 /// The body of a request, which has arrived completely.
@@ -270,12 +374,14 @@ impl RequestBody {
         self.announced
     }
 
-    /// Reads all of it. Memory for it is reserved before that.
+    /// Reads all of it. Memory for it is reserved as it arrives: a little at first, and then all that it can need. It
+    /// may hold that for `patience` while others wait for memory.
     pub async fn read(
         &mut self,
         max_bytes: usize,
         memory: &Pool,
         wait: Duration,
+        patience: Duration,
         pressure: &Pressure,
     ) -> Result<Received, Failure> {
         let announced = self.announced;
@@ -283,10 +389,25 @@ impl RequestBody {
             return Err(too_large(max_bytes));
         }
         let size = announced.unwrap_or(max_bytes);
-        let mut room = memory.reserve(size, wait, pressure).await?;
-        let bytes = Vec::with_capacity(announced.unwrap_or(0));
+        let first = size.min(FIRST_BYTES);
+        let mut room = memory.reserve(first, wait, pressure).await?;
+        let patience = Patience::new(memory, patience);
+        let bytes = Vec::with_capacity(announced.unwrap_or(0).min(first));
         let too_large = || too_large(max_bytes);
-        let bytes = self.collect(bytes, usize::MAX, max_bytes, too_large);
+        let growing = Growing {
+            room: &mut room,
+            most: size,
+            wait,
+            pressure,
+        };
+        let bytes = self.collect(
+            bytes,
+            usize::MAX,
+            max_bytes,
+            too_large,
+            Some(&patience),
+            Some(growing),
+        );
         let mut bytes = bytes.await?;
         if announced.is_none() {
             // Nobody knew how much it would be.
@@ -300,24 +421,33 @@ impl RequestBody {
     pub async fn start(&mut self, bytes: usize) -> Result<Start, Failure> {
         // At least one part is always taken, and the reader limits how large one is.
         let too_large = || too_large(usize::MAX);
-        let start = self.collect(Vec::new(), bytes, usize::MAX, too_large);
+        let start = self.collect(Vec::new(), bytes, usize::MAX, too_large, None, None);
         start.await.map(Start)
     }
 
-    /// Reads everything after the start, for which memory must be reserved. It is an error if all of it has more than
-    /// `max_bytes`.
+    /// Reads everything after the start, for which memory must be reserved, and may be held with `patience`. It is an
+    /// error if all of it has more than `max_bytes`.
     pub async fn rest(
         &mut self,
         start: Start,
         max_bytes: usize,
         too_large: impl FnOnce() -> Failure,
+        patience: &Patience<'_>,
     ) -> Result<Vec<u8>, Failure> {
         let Start(mut bytes) = start;
         if bytes.len() > max_bytes {
             return Err(too_large());
         }
         bytes.reserve_exact(self.announced.unwrap_or(0).saturating_sub(bytes.len()));
-        self.collect(bytes, usize::MAX, max_bytes, too_large).await
+        self.collect(
+            bytes,
+            usize::MAX,
+            max_bytes,
+            too_large,
+            Some(patience),
+            None,
+        )
+        .await
     }
 
     /// Adds what arrives to some bytes, until there are `wanted` or the body ends.
@@ -327,13 +457,23 @@ impl RequestBody {
         wanted: usize,
         max_bytes: usize,
         too_large: impl FnOnce() -> Failure,
+        patience: Option<&Patience<'_>>,
+        mut growing: Option<Growing<'_>>,
     ) -> Result<Vec<u8>, Failure> {
         let mut until = Instant::now() + BODY_TIMEOUT;
         loop {
             if bytes.len() >= wanted {
                 return Ok(bytes);
             }
-            let Ok(part) = timeout_at(until, self.next()).await else {
+            let next = timeout_at(until, self.next());
+            let part = match patience {
+                Some(patience) => tokio::select! {
+                    part = next => part,
+                    () = patience.pool.needed_since(patience.until) => return Err(patience.too_slow()),
+                },
+                None => next.await,
+            };
+            let Ok(part) = part else {
                 let message = "the body of the request took too long to arrive";
                 return Err(Refusal::new("TIMEOUT", message).into());
             };
@@ -342,6 +482,23 @@ impl RequestBody {
             };
             if part.len() > max_bytes - bytes.len() {
                 return Err(too_large());
+            }
+            if let (Some(growing), Some(patience)) = (&mut growing, patience) {
+                let needed = bytes.len() + part.len();
+                if needed > growing.room.bytes {
+                    // All that it can need at once, so that it waits for room at most once more.
+                    let bytes_wanted = growing.most.max(needed);
+                    let pool = patience.pool;
+                    pool.grow(
+                        growing.room,
+                        bytes_wanted,
+                        growing.wait,
+                        patience,
+                        growing.pressure,
+                    )
+                    .await?;
+                    bytes.reserve_exact(bytes_wanted.saturating_sub(bytes.len()));
+                }
             }
             bytes.extend_from_slice(&part);
             let length = u32::try_from(part.len()).unwrap_or(u32::MAX);
