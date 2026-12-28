@@ -1,6 +1,6 @@
 # RFC 0028: Partitioning series across servers
 
-- Status: draft. Its big choices are the owner's, listed under [Decisions for the owner](#decisions-for-the-owner).
+- Status: draft. Its big choices are still open, and listed under [Open decisions](#open-decisions).
 - Roadmap: Milestone 12, partitioning and clustering
 
 ## Problem
@@ -9,7 +9,7 @@ One Nova server holds every series of a database. Replication ([RFC 0021](0021-r
 failover ([RFC 0026](0026-automatic-failover.md)) copy all of it to every replica, so they make it safer, not larger.
 A database can't grow beyond the memory, disk and cores of one machine, and writes can't spread over several.
 
-## Decisions for the owner
+## Open decisions
 
 Nothing of this is in the server, and a database stays on one server until these are answered. Each question below
 can be answered without knowing the code: it says what Redis Cluster does, what this RFC recommends, and what that
