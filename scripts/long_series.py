@@ -8,9 +8,13 @@ directory and creates such series until one is refused, and does the same with o
 the refusal isn't SERIES_MEMORY_LIMIT, if a series that exists takes no more points then, or if the process ever took
 more than 1.3 times `max_memory_bytes`.
 
-"counted" is `nova_memory_bytes`, which Nova compares with that limit. "taken" is the memory of the process: the physical
+"counted" is `nova_memory_bytes`, which Nova compares with that limit. "taken" is the memory of the process: its physical
 footprint on macOS, which `/usr/bin/time -l` shows too, and the resident memory on Linux. Both are also given for each
-series, without what the empty server had. It runs on macOS and Linux with Python 3.10, and leaves nothing running.
+series, without what the empty server had. "in use" is what jemalloc counts in blocks that Nova has, on Linux only. It
+should not be above "counted" once the points are on the disk.
+
+Values that arrive in order leave the trees of the index emptier than others. `--order` chooses: `rising`, `random`, or
+`both`, one after the other. It runs on macOS and Linux with Python 3.10, and leaves nothing running.
 """
 
 import argparse
@@ -23,6 +27,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import zlib
 
 SERIES_BYTES = 12_288
 START = 1_700_000_000_000
@@ -31,35 +36,47 @@ AT_ONCE = 16
 MIB = 1 << 20
 
 
-def shared(number):
+def shared(_, number):
     """All but one of 40 labels are the same in every series."""
     labels = [("id", f"{number:08}")] + [(f"l{index:02}", "v") for index in range(39)]
     return fill(labels, len(labels) - 1)
 
 
-def one_long_value(number):
+def one_long_value(_, number):
     return fill([("host", "a"), ("path", f"{number:08}")], 1)
 
 
-def many_values(number):
+def many_values(_, number):
     """Every series has its own value of each label."""
     return fill([(f"{index:03}", f"{number:08}".ljust(42, "v")) for index in range(256)], 0)
 
 
-def ordinary(number):
+def ordinary(place, number):
     """5 labels of 12 to 36 bytes, as servers have them, of which one is different in every series."""
     host = f"web-{number % 1_000:04}.lagos.example"
     pod = f"checkout-7f9c6d5b8-{number:08}-x2k4q"
     labels = f'host="{host}",instance="{host}:9100",namespace="payments-eu-west",pod="{pod}",service="checkout-api"'
-    return f"ordinary{number // 50_000}{{{labels}}}"
+    return f"ordinary{place // 50_000}{{{labels}}}"
 
 
+# Each takes the place of a series, and the number that its values have.
 KINDS = {
     "most of it shared": shared,
     "one long value": one_long_value,
     "256 values": many_values,
     "5 ordinary labels": ordinary,
 }
+
+
+def shuffled(number):
+    """Another number below 100,000,000 for each, in no order, and always the same."""
+    left, right = divmod(number, 10_000)
+    for turn in range(4):
+        left, right = right, (left + zlib.crc32(f"{turn} {right}".encode())) % 10_000
+    return left * 10_000 + right
+
+
+ORDERS = {"rising": lambda number: number, "random": shuffled}
 
 
 def fill(labels, at):
@@ -128,21 +145,28 @@ class Server:
         self.socket.sendall("".join(f"{command}\n" for command in commands).encode())
         return [self.answers.readline().decode().rstrip("\n") for _ in commands]
 
-    def counted(self):
+    def memory(self):
+        """What Nova counts, what its process takes, and what jemalloc has in use, or 0 without jemalloc."""
         with urllib.request.urlopen(f"http://{self.status}/metrics", timeout=30) as response:
-            for line in response.read().decode().splitlines():
-                if line.startswith("nova_memory_bytes "):
-                    return int(float(line.split()[1]))
-        sys.exit("Nova has no metric nova_memory_bytes")
+            lines = [line for line in response.read().decode().splitlines() if not line.startswith("#")]
+        metrics = {name: float(value) for name, value in (line.rsplit(" ", 1) for line in lines)}
+        if "nova_memory_bytes" not in metrics:
+            sys.exit("Nova has no metric nova_memory_bytes")
+        taken = process_memory(self.process.pid)[0]
+        return metrics["nova_memory_bytes"], taken, metrics.get("nova_allocator_allocated_bytes", 0)
 
 
-def measure(program, kind, limit, settle):
+def measure(program, kind, order, limit, settle):
     """Fills one server. Returns what is wrong."""
     wrong = []
-    series_of = KINDS[kind]
-    with tempfile.TemporaryDirectory(prefix="nova-long-") as folder, Server(program, pathlib.Path(folder), limit) as server:
+
+    def series_of(place):
+        return KINDS[kind](place, ORDERS[order](place))
+
+    folder = tempfile.TemporaryDirectory(prefix="nova-long-")
+    with folder, Server(program, pathlib.Path(folder.name), limit) as server:
         time.sleep(1)
-        empty = server.counted(), process_memory(server.process.pid)[0]
+        empty = server.memory()
         created, refused = 0, None
         while refused is None:
             numbers = range(created, created + AT_ONCE)
@@ -152,28 +176,31 @@ def measure(program, kind, limit, settle):
                 elif answer != "OK":
                     refused = refused or answer
         if "SERIES_MEMORY_LIMIT" not in refused:
-            wrong.append(f"{kind}: series {created + 1} was refused with {refused[:200]}")
-        print(f"\n{kind}: {created:,} series, then {refused[:60]}...")
-        print(f"{'':>26} {'counted':>10} {'taken':>10} {'counted, each':>14} {'taken, each':>12} {'taken/counted':>14}")
+            wrong.append(f"{kind}, {order}: series {created + 1} was refused with {refused[:200]}")
+        print(f"\n{kind}, {order}: {created:,} series, then {refused[:60]}...")
+        print(f"{'':>17} {'counted':>8} {'taken':>8} {'in use':>8}  "
+              f"{'each: counted':>13} {'taken':>8} {'in use':>8} {'in use/counted':>15}")
 
         def show(moment):
-            counted, taken = server.counted(), process_memory(server.process.pid)[0]
-            each = [(now - before) / created for now, before in zip((counted, taken), empty)]
-            print(f"{moment:>26} {counted / MIB:>6,.0f} MiB {taken / MIB:>6,.0f} MiB {each[0]:>14,.0f} {each[1]:>12,.0f} "
-                  f"{each[1] / each[0]:>14.2f}", flush=True)
+            now = server.memory()
+            each = [(value - before) / created for value, before in zip(now, empty)]
+            has_blocks = now[2] > 0
+            whole = " ".join(f"{value / MIB:>4,.0f} MiB" for value in now[:2 + has_blocks])
+            blocks = f"{each[2]:>8,.0f} {each[2] / each[0]:>15.3f}" if has_blocks else ""
+            print(f"{moment:>17} {whole:<26}  {each[0]:>13,.0f} {each[1]:>8,.0f} {blocks}", flush=True)
 
-        print(f"{'empty':>26} {empty[0] / MIB:>6,.0f} MiB {empty[1] / MIB:>6,.0f} MiB")
+        print(f"{'empty':>17} " + " ".join(f"{value / MIB:>4,.0f} MiB" for value in empty[:2 + (empty[2] > 0)]))
         show("full")
         for answer in server.ask([f"WRITE {series_of(number)} {START + 1_000} 2" for number in (0, created - 1)]):
             if answer != "OK":
-                wrong.append(f"{kind}: a point of a series that exists was refused with {answer[:200]}")
+                wrong.append(f"{kind}, {order}: a point of a series that exists was refused with {answer[:200]}")
         # The points move to disk meanwhile, and the server then has the index of their segment as well.
         time.sleep(settle)
         show(f"{settle} seconds later")
         highest = process_memory(server.process.pid)[1]
-        print(f"{'most ever':>26} {'':>10} {highest / MIB:>6,.0f} MiB, {highest / limit:.2f} times the limit")
+        print(f"{'most ever':>17} {'':>8} {highest / MIB:>4,.0f} MiB, {highest / limit:.2f} times the limit")
         if highest > 1.3 * limit:
-            wrong.append(f"{kind}: the process took {highest / limit:.2f} times max_memory_bytes")
+            wrong.append(f"{kind}, {order}: the process took {highest / limit:.2f} times max_memory_bytes")
     return wrong
 
 
@@ -181,11 +208,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("program", type=pathlib.Path, help="the nova-server to measure")
     parser.add_argument("--memory-mib", type=int, default=256, help="max_memory_bytes, in MiB")
+    parser.add_argument("--order", choices=[*ORDERS, "both"], default="rising", help="the order of the values")
     parser.add_argument("--settle", type=int, default=15, help="seconds until the second look")
     options = parser.parse_args()
     program = options.program.resolve()
     print(f"max_memory_bytes is {options.memory_mib} MiB")
-    wrong = [line for kind in KINDS for line in measure(program, kind, options.memory_mib * MIB, options.settle)]
+    orders = ORDERS if options.order == "both" else [options.order]
+    limit = options.memory_mib * MIB
+    runs = [(kind, order) for kind in KINDS for order in orders]
+    wrong = [line for run in runs for line in measure(program, *run, limit, options.settle)]
     if wrong:
         sys.exit("\n" + "\n".join(wrong))
 
