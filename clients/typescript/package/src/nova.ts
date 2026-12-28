@@ -41,7 +41,7 @@ const FEATURES: { [command: string]: string } = {
 export interface NovaOptions {
   /** The password, if the server has one. It isn't encrypted on its way. */
   password?: string;
-  /** The user. Nova has only one so far, `default`, who doesn't have to be named. */
+  /** The user whose `password` it is, if the server has several users. If none is named, it is `default`. */
   user?: string;
   /** How long `write`, `writeMany`, and `close` try before they throw `NotStored`. `"30s"` by default. */
   timeout?: Duration;
