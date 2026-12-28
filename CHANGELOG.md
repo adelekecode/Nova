@@ -353,6 +353,10 @@ Nova has not had a release yet.
 
 ### Changed
 
+- **A start makes a key only for series that it doesn't know yet.** A start reads the index of every segment, and most
+  of their series are in other segments too. It made a key of each, with a copy of every name and value, and threw
+  away all but the first. Now it looks a series up by the names in the file, and makes a key only for a new one. Names
+  that a file doesn't have in order are sorted or refused as before. [Capacity](docs/guides/capacity.md)
 - **Errors of reads and writes name a file without saying where it is.** When a file can't be read or written, the answer
   has its name and the reason, such as `I/O error on 00000000000000000017.seg: Too many open files`, in every protocol.
   The log has the whole path, at most once a minute for each file, and `left_out` counts the errors in between. Answers to

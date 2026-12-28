@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-use nova_types::{Point, SeriesKey};
+use nova_types::{Keep, Point, SeriesKey};
 
 use crate::{
     BlockFault, BlockStats, Covered, DamagedBlock, Gap, GapFault, OpenFiles, RequiredFiles,
@@ -185,7 +185,7 @@ pub fn live_segments(directory: &Path) -> Result<Vec<LiveSegment>, StorageError>
     let paths = store::live_paths(directory)?.into_iter();
     Ok(paths
         .map(|path| LiveSegment {
-            segment: store::open_live(path.clone(), Arc::new),
+            segment: store::open_live(path.clone(), Keep(Arc::new)),
             path,
         })
         .collect())

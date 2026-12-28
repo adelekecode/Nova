@@ -195,13 +195,13 @@ fn missing_files() {
     // The copy of its index still says what it had.
     let index = unusable.index.as_ref().unwrap();
     assert_eq!(index.points(), 1);
-    assert!(store.retry_unusable(Arc::new).is_empty());
+    assert!(store.retry_unusable(nova_types::Keep(Arc::new)).is_empty());
     assert_eq!(store.unusable().len(), 1);
     // Nothing that is in the manifest is removed.
     store.remove_orphans().unwrap();
 
     fs::rename(directory.path().join("elsewhere"), &segment).unwrap();
-    let [back] = &store.retry_unusable(Arc::new)[..] else {
+    let [back] = &store.retry_unusable(nova_types::Keep(Arc::new))[..] else {
         panic!("{:?}", store.unusable());
     };
     assert_eq!(back.path(), segment);

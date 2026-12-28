@@ -10,7 +10,9 @@ use nova_compression::{
     compress_block, decode_timestamps, decode_values, decompress_block, encode_timestamps,
     encode_values, read_varint, write_varint,
 };
-use nova_types::{InvalidSeries, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, SeriesKey};
+use nova_types::{
+    InvalidSeries, MAX_STORED_LABELS, MAX_STORED_SERIES_BYTES, SeriesKey, ShareKeys, StoredText,
+};
 
 use crate::{
     BlockStats,
@@ -577,7 +579,7 @@ pub fn is_intact(header: &[u8; HEADER_BYTES], sections: &[u8], file_bytes: u64) 
 pub fn decode(
     header: &Header,
     sections: &[u8],
-    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    share: impl ShareKeys,
 ) -> Result<Vec<SeriesEntry>, &'static str> {
     // Every series has blocks, so a file can't announce more names than it has bytes for.
     if header.series_count > header.block_count {
@@ -622,10 +624,12 @@ fn decode_series(
     header: &Header,
     section: &[u8],
     strings: &[Box<str>],
-    mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+    mut share: impl ShareKeys,
 ) -> Result<Vec<(Arc<SeriesKey>, usize)>, &'static str> {
     let mut series: Vec<(Arc<SeriesKey>, usize)> = Vec::new();
     let mut names_bytes = 0;
+    // The labels of one series at a time, borrowed from `strings`.
+    let mut labels: Vec<(&str, &str)> = Vec::new();
     read_parts(section, |mut part| {
         let string = |part: &mut &[u8]| -> Result<&str, &'static str> {
             let position: usize = read_number(part)?;
@@ -642,22 +646,47 @@ fn decode_series(
             if count > MAX_STORED_LABELS {
                 return Err("a series has too many labels");
             }
-            let labels = (0..count)
-                .map(|_| Ok((string(&mut part)?, string(&mut part)?)))
-                .collect::<Result<Vec<_>, &'static str>>()?;
-            let key = SeriesKey::from_stored(metric, &labels).map_err(|error| match error {
-                InvalidSeries::Metric(_) => "invalid metric name",
-                InvalidSeries::TooLong => "the names of a series are too long",
-                InvalidSeries::Labels(_) | InvalidSeries::Syntax => "invalid labels",
-            })?;
-            names_bytes += key.stored_bytes() as u64;
+            labels.clear();
+            for _ in 0..count {
+                labels.push((string(&mut part)?, string(&mut part)?));
+            }
+            // Most series of a segment are known already, from other segments. One is found by its text, which
+            // makes no key, if its labels are in the order of a key: names strictly ascending. A key that is known
+            // was accepted before, so it is valid. Any other is made a key as it always was, which checks it and
+            // sorts its labels.
+            let in_order = labels.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            let text = StoredText {
+                metric,
+                labels: &labels,
+            };
+            let known = if in_order { share.known(&text) } else { None };
+            // A new key is shared only once it passed the checks below, as before.
+            let key = match known {
+                Some(key) => Ok(key),
+                None => Err(SeriesKey::from_stored(metric, &labels).map_err(
+                    |error| match error {
+                        InvalidSeries::Metric(_) => "invalid metric name",
+                        InvalidSeries::TooLong => "the names of a series are too long",
+                        InvalidSeries::Labels(_) | InvalidSeries::Syntax => "invalid labels",
+                    },
+                )?),
+            };
+            let found: &SeriesKey = match &key {
+                Ok(known) => known,
+                Err(new) => new,
+            };
+            names_bytes += found.stored_bytes() as u64;
             if names_bytes > MAX_NAMES_BYTES {
                 return Err("the names of all series are too long");
             }
-            if series.last().is_some_and(|(previous, _)| **previous >= key) {
+            if series
+                .last()
+                .is_some_and(|(previous, _)| **previous >= *found)
+            {
                 return Err("series are out of order");
             }
-            series.push((share(key), read_number(&mut part)?));
+            let key = key.unwrap_or_else(|new| share.share(new));
+            series.push((key, read_number(&mut part)?));
         }
         Ok(())
     })?;
@@ -743,9 +772,9 @@ fn assign(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::HashSet, sync::Arc};
 
-    use nova_types::SeriesKey;
+    use nova_types::{Keep, SeriesKey, SeriesText, ShareKeys};
 
     use super::{
         CHECK_PART_BYTES, Checksums, Header, IndexBuilder, MAX_NAMES_BYTES,
@@ -774,7 +803,7 @@ mod tests {
                 let row = [metric, 1, count as u64, count as u64 + 1, 1];
                 section.add(|part| row.iter().for_each(|number| write_varint(*number, part)));
             }
-            let found = decode_series(&header(count), &section.finish(), &names, Arc::new);
+            let found = decode_series(&header(count), &section.finish(), &names, Keep(Arc::new));
             let expected = "the names of all series are too long";
             assert_eq!(
                 found.map(|series| series.len()),
@@ -794,8 +823,113 @@ mod tests {
                 let row: [u64; 3] = [metric, 0, 1];
                 section.add(|part| row.iter().for_each(|number| write_varint(*number, part)));
             }
-            let found = decode_series(&header(2), &section.finish(), &names, Arc::new);
+            let found = decode_series(&header(2), &section.finish(), &names, Keep(Arc::new));
             assert_eq!(found.map(|series| series.len()), expected, "{order:?}");
+        }
+    }
+
+    /// Knows some series, as the index of all series does, and adds those it is given.
+    #[derive(Default)]
+    struct Known(HashSet<Arc<SeriesKey>>);
+
+    impl ShareKeys for Known {
+        fn known(&mut self, text: &dyn SeriesText) -> Option<Arc<SeriesKey>> {
+            self.0.get(text).cloned()
+        }
+
+        fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
+            if let Some(known) = self.0.get(&key) {
+                return Arc::clone(known);
+            }
+            let key = Arc::new(key);
+            self.0.insert(Arc::clone(&key));
+            key
+        }
+    }
+
+    /// Decodes rows of the series section, each the positions of a metric, of the number of labels, of their names
+    /// and values, and the number of blocks, once with nothing known and once knowing `known`. Both must give the
+    /// same: the same keys, or the same error. Known series keep the key that was known.
+    fn decode_both(names: &[&str], rows: &[&[u64]], known: &[&str]) -> Result<usize, &'static str> {
+        let names: Vec<Box<str>> = names.iter().map(|&name| name.into()).collect();
+        let mut section = Parts::default();
+        for row in rows {
+            section.add(|part| row.iter().for_each(|number| write_varint(*number, part)));
+        }
+        let section = section.finish();
+        let alone = decode_series(&header(rows.len()), &section, &names, Keep(Arc::new));
+        let known: Vec<Arc<SeriesKey>> = known
+            .iter()
+            .map(|key| Arc::new(key.parse().unwrap()))
+            .collect();
+        let mut sharing = Known(known.iter().cloned().collect());
+        let shared = decode_series(&header(rows.len()), &section, &names, &mut sharing);
+        let keys = |found: &Result<Vec<(Arc<SeriesKey>, usize)>, &'static str>| {
+            found.clone().map(|series| {
+                let keys = series
+                    .into_iter()
+                    .map(|(key, blocks)| ((*key).clone(), blocks));
+                keys.collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(keys(&alone), keys(&shared));
+        if let Ok(series) = &shared {
+            for (key, _) in series {
+                let same = known.iter().find(|known| **known == *key);
+                assert!(same.is_none_or(|same| Arc::ptr_eq(same, key)), "{key}");
+                assert!(sharing.0.contains(key), "{key}");
+            }
+        }
+        shared.map(|series| series.len())
+    }
+
+    /// Series that are known already are found by their text, and give the same index as when they are made keys.
+    #[test]
+    fn known_series_give_the_same_index() {
+        // Sorted, as a file has them.
+        let names = ["", " m", "a", "b", "host", "m", "x", "y", "zone"];
+        let (empty, bad, name_a, name_b, host, name_m, name_x, name_y, zone) =
+            (0, 1, 2, 3, 4, 5, 6, 7, 8);
+        let known = [
+            r#"m{host="x"}"#,
+            r#"m{host="y"}"#,
+            r#"x{host="b",zone="a"}"#,
+            "y",
+        ];
+        // Known, new, known, a known one with its labels in another order, which is sorted as before, and a new one
+        // without labels.
+        let rows: [&[u64]; 5] = [
+            &[name_m, 1, host, name_x, 1],
+            &[name_m, 2, host, name_x, zone, name_y, 2],
+            &[name_m, 1, host, name_y, 3],
+            &[name_x, 2, zone, name_a, host, name_b, 1],
+            &[name_y, 0, 1],
+        ];
+        assert_eq!(decode_both(&names, &rows, &known), Ok(5));
+        assert_eq!(decode_both(&names, &rows, &[]), Ok(5));
+
+        // Damaged rows give the same error as before, whether their series is known or not.
+        let damaged: [(&[&[u64]], &str); 8] = [
+            (
+                &[&[name_m, 1, host, name_x, 1], &[name_m, 1, host, name_x, 1]],
+                "series are out of order",
+            ),
+            (
+                &[&[name_m, 1, host, name_y, 1], &[name_m, 1, host, name_x, 1]],
+                "series are out of order",
+            ),
+            (
+                &[&[name_m, 2, host, name_x, host, name_y, 1]],
+                "invalid labels",
+            ),
+            (&[&[name_m, 1, host, empty, 1]], "invalid labels"),
+            (&[&[name_m, 1, empty, name_x, 1]], "invalid labels"),
+            (&[&[bad, 1, host, name_x, 1]], "invalid metric name"),
+            (&[&[empty, 0, 1]], "invalid metric name"),
+            (&[&[name_m, 1, host, 99, 1]], "a name is missing"),
+        ];
+        for (rows, expected) in damaged {
+            assert_eq!(decode_both(&names, rows, &known), Err(expected), "{rows:?}");
         }
     }
 

@@ -3,7 +3,7 @@
 use std::{mem, path::PathBuf, sync::Arc};
 
 use nova_compression::{encode_timestamps, encode_values};
-use nova_types::{Point, SeriesKey};
+use nova_types::{Point, SeriesKey, SeriesText, ShareKeys};
 
 use crate::{
     BlockStats, MAX_BLOCK_POINTS, Segment, StorageError,
@@ -155,11 +155,12 @@ impl SegmentWriter {
         index_copy::write(&path, &image)?;
         self.file.publish()?;
         // What was written is read back, so these are the same keys in the same order.
-        let mut keys = self.keys.into_iter();
-        Segment::open_sharing(path, |found| {
-            let key = keys.next().filter(|key| **key == found);
-            key.unwrap_or_else(|| Arc::new(found))
-        })
+        Segment::open_sharing(
+            path,
+            ReadBack {
+                keys: self.keys.into_iter().peekable(),
+            },
+        )
     }
 
     fn check_complete(&self) -> Result<(), StorageError> {
@@ -200,5 +201,21 @@ impl SegmentWriter {
         self.timestamps.clear();
         self.values.clear();
         Ok(())
+    }
+}
+
+/// Gives the keys that a segment was written with to the same segment as it is read back, so that it makes none.
+struct ReadBack {
+    keys: std::iter::Peekable<std::vec::IntoIter<Arc<SeriesKey>>>,
+}
+
+impl ShareKeys for ReadBack {
+    fn known(&mut self, text: &dyn SeriesText) -> Option<Arc<SeriesKey>> {
+        self.keys.next_if(|key| <dyn SeriesText>::eq(&**key, text))
+    }
+
+    fn share(&mut self, found: SeriesKey) -> Arc<SeriesKey> {
+        let key = self.keys.next().filter(|key| **key == found);
+        key.unwrap_or_else(|| Arc::new(found))
     }
 }

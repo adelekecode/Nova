@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use nova_types::SeriesKey;
+use nova_types::{Keep, ShareKeys};
 use nova_wal::sync;
 
 use crate::{
@@ -71,7 +71,7 @@ impl SegmentStore {
     /// Returns an error if the manifest is damaged, or is missing although there are segments, or if a live segment
     /// has a newer version or can't be opened for another reason than damage, such as missing rights.
     pub fn open(directory: impl Into<PathBuf>) -> Result<Self, StorageError> {
-        Self::open_sharing(directory, Arc::new)
+        Self::open_sharing(directory, Keep(Arc::new))
     }
 
     /// Like [`SegmentStore::open`], but segments keep what `share` returns for each of their keys. Without this,
@@ -82,7 +82,7 @@ impl SegmentStore {
     /// Returns the same errors as [`SegmentStore::open`]. `share` can have been called by then.
     pub fn open_sharing(
         directory: impl Into<PathBuf>,
-        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+        mut share: impl ShareKeys,
     ) -> Result<Self, StorageError> {
         let directory = directory.into();
         fs::create_dir_all(&directory)
@@ -293,7 +293,7 @@ impl SegmentStore {
             .position(|live| Arc::ptr_eq(live, segment));
         let position = position.ok_or(StorageError::InvalidInput("the segment can't be read"))?;
         let path = segment.path().to_owned();
-        let Ok(index) = Segment::open_index_copy(path.clone(), Arc::new) else {
+        let Ok(index) = Segment::open_index_copy(path.clone(), Keep(Arc::new)) else {
             return Ok(false);
         };
         let segment = self.segments.remove(position);
@@ -314,10 +314,7 @@ impl SegmentStore {
 
     /// Tries again to open the live segments that couldn't be read. Returns those that can be read now. They take
     /// their places among [`SegmentStore::segments`], and keep what [`Segment::uses_index_copy`] says.
-    pub fn retry_unusable(
-        &mut self,
-        mut share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-    ) -> Vec<Arc<Segment>> {
+    pub fn retry_unusable(&mut self, mut share: impl ShareKeys) -> Vec<Arc<Segment>> {
         let mut opened = Vec::new();
         let mut position = 0;
         let mut unusable = Vec::new();
@@ -953,7 +950,7 @@ impl UnusableSegment {
         path: PathBuf,
         error: StorageError,
         stored: Option<&Times>,
-        share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
+        share: impl ShareKeys,
     ) -> Self {
         let index = Segment::open_index_copy(path.clone(), share).ok();
         let index = index.map(Arc::new);
@@ -1093,10 +1090,7 @@ pub fn live_segment_numbers(directory: &Path) -> Result<Vec<u64>, StorageError> 
     }
 }
 
-pub fn open_live(
-    path: PathBuf,
-    share: impl FnMut(SeriesKey) -> Arc<SeriesKey>,
-) -> Result<Arc<Segment>, StorageError> {
+pub fn open_live(path: PathBuf, share: impl ShareKeys) -> Result<Arc<Segment>, StorageError> {
     match Segment::open_sharing(path.clone(), share) {
         Ok(segment) => Ok(Arc::new(segment)),
         Err(StorageError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {

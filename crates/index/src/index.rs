@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use nova_types::{IdMap, MetricName, SeriesId, SeriesKey};
+use nova_types::{IdMap, MetricName, SeriesId, SeriesKey, SeriesText, ShareKeys};
 
 use crate::{IndexError, memory, postings::Postings};
 
@@ -282,6 +282,19 @@ impl SeriesIndex {
 ///
 /// Every entry has to be hashed again for this, which would take up to half of the time of a compaction. If
 /// new series replace those that were removed, the table would only have to grow again.
+impl ShareKeys for SeriesIndex {
+    /// Finds a known series by its text, so that no key is made for it.
+    fn known(&mut self, text: &dyn SeriesText) -> Option<Arc<SeriesKey>> {
+        self.ids
+            .get_key_value(text)
+            .map(|(known, _)| Arc::clone(known))
+    }
+
+    fn share(&mut self, key: SeriesKey) -> Arc<SeriesKey> {
+        Self::share(self, key)
+    }
+}
+
 fn shrink<K: Eq + Hash, V, S: BuildHasher>(table: &mut HashMap<K, V, S>) {
     table.shrink_to(4 * table.len());
 }

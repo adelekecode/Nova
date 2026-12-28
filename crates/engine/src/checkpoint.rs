@@ -1130,7 +1130,7 @@ impl Checkpointer {
         }
         let mut files = self.shared.lock_files();
         let mut memory = self.shared.write_memory();
-        let opened = files.store.retry_unusable(|key| memory.index.share(key));
+        let opened = files.store.retry_unusable(&mut memory.index);
         for segment in &opened {
             info!(path = %segment.path().display(), "a segment that couldn't be read can be read again");
             memory.insert_disk_segment(Arc::clone(segment), files.store.segments());
