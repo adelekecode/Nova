@@ -220,7 +220,8 @@ about as old as its retention are deleted now and then, and its own rollup has t
 of its two series, less what a deletion took, also once the points have expired; a deletion refused with
 `ROLLUP_FROZEN` changes nothing. No write may wait longer than `--max-wait` seconds for a confirmation, or be refused for
 an unexpected reason; the table counts refusals by reason. A failed pair keeps its directories and logs; one that passed
-keeps the last lines of each server's log in `logs/`, and the table counts the warnings and errors in them. A pair during which the machine slept, as a laptop does, is dropped and shown as
+keeps the last lines of each server's log in `logs/`, and the table counts the warnings and errors in them, and how often
+a replica restarted itself with a new copy, by the warning before it. A pair during which the machine slept, as a laptop does, is dropped and shown as
 slept, since the script sees the wall clock go further than the steady clock. `--break` breaks one check on purpose, and the run must then fail. `--trial NOVA_SERVER`
 uses one build for both, to try the script.
 

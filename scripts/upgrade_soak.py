@@ -54,7 +54,8 @@ The checks, for each pair:
   expected: a server that is stopped, hands over, was replaced, or is a replica. The table counts refusals by reason.
 
 A pair that passed is deleted, but keeps the last lines of each server's log in `logs/`, and the table counts the
-warnings and errors in them by message.
+warnings and errors in them by message. It also counts how often a server restarted itself to put a new copy from its
+primary in place, which isn't a failure, with the warning that came before each.
 
 A pair during which the machine slept is dropped, neither passed nor failed, since a server that sleeps keeps none of
 the times that the checks expect. The steady clock stops during a sleep and the wall clock doesn't, so the script notices
@@ -231,6 +232,19 @@ def milliseconds(text):
     return int(match[1]) * units[match[2]]
 
 
+def log_message(line):
+    """The level and message of a warning or error in a server's log, without its fields and numbers, or None."""
+    match = re.match(r"\S+\s+(WARN|ERROR)\s+(.*)", line)
+    if not match:
+        return None
+    message = re.sub(r"\d+", "N", re.split(r" \w+=", match[2], maxsplit=1)[0])
+    return f"{match[1]} {message[:150]}"
+
+
+# What a server logs when it restarts itself to put a new copy from its primary in place.
+SELF_COPY = "the copy from the primary goes in place of the data when Nova starts again"
+
+
 class Server:
     """One data directory, run by one build or the other, as the primary or as a replica."""
 
@@ -248,6 +262,15 @@ class Server:
 
     def ask(self, command, timeout=10.0):
         return self.connection.ask(command, timeout)
+
+    def ask_fresh(self, command, timeout=60.0):
+        """Sends a command on a new connection: a server that restarted itself, as a replica does to put a new copy in
+        place, has closed the one that stays open, and a command sent there would get no answer."""
+        connection = Connection(self.address)
+        try:
+            return connection.ask(command, timeout)
+        finally:
+            connection.close()
 
     def report(self):
         return parse_report(self.ask("REPLICA", timeout=2.0))
@@ -653,9 +676,9 @@ class Pair:
             answer = answers[0] if answers else None
             if answer is None or not answer.startswith("OK"):
                 # The old primary is off, so nothing takes writes there: the replica takes over with what it has.
-                ok(new.ask("REPLICA PROMOTE FORCE", timeout=60.0), f"REPLICA PROMOTE FORCE on {new.name}")
+                ok(new.ask_fresh("REPLICA PROMOTE FORCE"), f"REPLICA PROMOTE FORCE on {new.name}")
         else:
-            ok(new.ask("REPLICA PROMOTE", timeout=60.0), f"REPLICA PROMOTE on {new.name}")
+            ok(new.ask_fresh("REPLICA PROMOTE"), f"REPLICA PROMOTE on {new.name}")
         self.primary, self.replica = new, old
         self.writer.primary = new
         if kill == "promoted":
@@ -670,7 +693,7 @@ class Pair:
         # Until its handover has ended, the old primary refuses REPLICA OF, as Redis refuses REPLICAOF during a FAILOVER.
         deadline = time.monotonic() + CATCH_UP_SECONDS
         while True:
-            answer = old.ask(f"REPLICA OF {host_port(new.address)}", timeout=60.0)
+            answer = old.ask_fresh(f"REPLICA OF {host_port(new.address)}")
             if answer is None or "hands over" not in answer or time.monotonic() > deadline:
                 break
             time.sleep(0.2)
@@ -1006,6 +1029,8 @@ class Run:
         self.longest_step_aside = 0.0
         self.pairs = []
         self.slept = 0
+        # Restarts of a replica by itself with a new copy, by the last warning before each.
+        self.copies = collections.Counter()
         # Warnings and errors in the logs of the pairs that were deleted, by their message without numbers.
         self.warnings = collections.Counter()
 
@@ -1105,14 +1130,29 @@ class Run:
         for server in (pair.a, pair.b):
             lines = server.log_lines()
             for line in lines:
-                match = re.match(r"\S+\s+(WARN|ERROR)\s+(.*)", line)
-                if match:
-                    message = re.sub(r"\d+", "N", re.split(r" \w+=", match[2], maxsplit=1)[0])
-                    self.warnings[f"{match[1]} {message[:150]}"] += 1
+                message = log_message(line)
+                if message:
+                    self.warnings[message] += 1
             (kept / f"{pair.directory.name}-{server.name}.log").write_text(
                 "\n".join(lines[-LOG_TAIL_LINES:]) + "\n")
 
+    def count_copies(self, pair):
+        """How often a server of the pair restarted itself with a new copy; each counts by the warning before it."""
+        count = 0
+        for server in (pair.a, pair.b):
+            reason = "no warning before it"
+            for line in server.log_lines():
+                if SELF_COPY in line:
+                    count += 1
+                    self.copies[reason] += 1
+                    reason = "no warning before it"
+                elif log_message(line):
+                    code = re.search(r' code="(\w+)"', line)
+                    reason = log_message(line) + (f" ({code[1]})" if code else "")
+        return count
+
     def note(self, pair, confirmed):
+        copies = self.count_copies(pair)
         if pair.writer:
             self.refusals.update(pair.writer.refusals)
             self.longest_wait = max(self.longest_wait, pair.writer.longest_wait)
@@ -1122,8 +1162,8 @@ class Run:
         if slept:
             self.slept += 1
         self.rows.append(
-            (pair.name, pair.order, kills, pair.old_replica, pair.excused, time.monotonic() - pair.started, confirmed,
-             slept),
+            (pair.name, pair.order, kills, pair.old_replica, pair.excused, copies, time.monotonic() - pair.started,
+             confirmed, slept),
         )
 
     def main(self):
@@ -1146,11 +1186,16 @@ class Run:
             raise Failure("the machine slept during every pair, so nothing was checked")
 
     def table(self):
-        print(f"{'pair':<9} {'order':<14} {'kills and restarts':<36} {'old replica':<11} {'set aside':>9} {'seconds':>8} "
-              f"{'confirmed':>10}")
-        for name, order, kills, old_replica, excused, seconds, confirmed, slept in self.rows:
+        print(f"{'pair':<9} {'order':<14} {'kills and restarts':<36} {'old replica':<11} {'set aside':>9} {'copies':>6} "
+              f"{'seconds':>8} {'confirmed':>10}")
+        for name, order, kills, old_replica, excused, copies, seconds, confirmed, slept in self.rows:
             shown = f"slept {slept:.0f} s" if slept else "failed" if confirmed is None else str(confirmed)
-            print(f"{name:<9} {order:<14} {kills:<36} {old_replica:<11} {excused:>9} {seconds:>8.1f} {shown:>10}")
+            print(f"{name:<9} {order:<14} {kills:<36} {old_replica:<11} {excused:>9} {copies:>6} {seconds:>8.1f} "
+                  f"{shown:>10}")
+        if self.copies:
+            print(f"a replica restarted itself with a new copy {sum(self.copies.values())} times, after:")
+            for reason, count in self.copies.most_common():
+                print(f"  {count:>6}  {reason}")
         if self.slept:
             print(f"dropped because the machine slept: {self.slept} of {len(self.rows)} pairs")
         print(f"longest wait for a confirmed write: {self.longest_wait:.1f} s, of at most {self.options.max_wait:g} s")
