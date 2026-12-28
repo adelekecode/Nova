@@ -14,6 +14,10 @@ The server is the release build, with jemalloc on Linux, as published. Its memor
 resident memory and its highest from `/proc`, and `nova_memory_bytes`, `nova_allocator_resident_bytes` and
 `nova_series` from `/metrics`.
 
+With `--probe`, one more client writes a point every 5 ms on a fixed schedule, and the series are sampled every 50 ms,
+so that the table can say when the longest waits came and how many series there were then. It is off by default, so
+that the published measurement stays as it was.
+
 It writes `table.md`, and the JSON of every run of nova-bench, into `--work`. The table gives the median of the rounds,
 with the lowest and highest, for the other clients' writes and reads before, during and after the flood, and for the
 flood itself and memory.
@@ -61,17 +65,22 @@ def process_memory(pid):
 
 
 class Sampler:
-    def __init__(self, pid):
+    def __init__(self, pid, interval=0.25):
         self.pid = pid
+        self.interval = interval
         self.highest = {}
         self.last = {}
+        # (time, series) of every sample.
+        self.series = []
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self.loop, daemon=True)
         self.thread.start()
 
     def loop(self):
-        while not self.stopping.wait(0.25):
+        while not self.stopping.wait(self.interval):
             found = metrics() | process_memory(self.pid)
+            if "nova_series" in found:
+                self.series.append((time.time(), found["nova_series"]))
             self.last = found or self.last
             for name, value in found.items():
                 self.highest[name] = max(self.highest.get(name, value), value)
@@ -79,6 +88,42 @@ class Sampler:
     def stop(self):
         self.stopping.set()
         self.thread.join()
+
+
+class Probe:
+    """Writes one point every 5 ms on a fixed schedule, and notes when each was due and how long it waited."""
+
+    def __init__(self):
+        self.waits = []
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(target=self.loop, daemon=True)
+        self.thread.start()
+
+    def loop(self):
+        host, port = ADDRESS.rsplit(":", 1)
+        connection = socket.create_connection((host, int(port)), timeout=60)
+        connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        answers = connection.makefile("rb")
+        due = time.time()
+        while not self.stopping.is_set():
+            pause = due - time.time()
+            if pause > 0:
+                time.sleep(pause)
+            connection.sendall(f'WRITE flood_probe{{probe="1"}} {int(time.time() * 1000)} 1\n'.encode())
+            answers.readline()
+            self.waits.append((due, time.time() - due))
+            due += 0.005
+        connection.close()
+
+    def stop(self):
+        self.stopping.set()
+        self.thread.join()
+
+
+def series_at(samples, moment):
+    """The series that the samples say there were at a moment, from the nearest sample before it."""
+    before = [count for when, count in samples if when <= moment]
+    return before[-1] if before else None
 
 
 def wait_for(address, seconds):
@@ -104,15 +149,21 @@ def run(programs, work, mode, round_number, options):
         env=environment, stdout=log, stderr=log)
     try:
         wait_for(ADDRESS, 120)
-        sampler = Sampler(server.pid)
+        sampler = Sampler(server.pid, 0.05 if options.probe else 0.25)
+        probe = Probe() if options.probe else None
         result = work / f"bench-{mode}-{round_number}.json"
         subprocess.run(
             [programs / "nova-bench", "--address", ADDRESS, "--clients", "4", "--batch-sizes", "10", "--readers", "1",
              "--flood", mode, "--seconds", str(options.seconds), "--json", str(result)],
             check=True, stdout=sys.stdout, stderr=sys.stderr)
         sampler.stop()
+        longest = []
+        if probe:
+            probe.stop()
+            for due, waited in sorted(probe.waits, key=lambda wait: -wait[1])[:3]:
+                longest.append((waited, series_at(sampler.series, due)))
         report = json.loads(result.read_text())
-        return {"report": report, "highest": sampler.highest, "last": sampler.last}
+        return {"report": report, "highest": sampler.highest, "last": sampler.last, "longest": longest}
     finally:
         server.terminate()
         try:
@@ -180,6 +231,11 @@ def table(results, options, server):
     row("Highest nova_memory_bytes", lambda run: (run["highest"].get("nova_memory_bytes") or 0) / MIB or None,
         " MiB")
     row("Series at the end", lambda run: run["last"].get("nova_series"))
+    if options.probe:
+        lines.append("| Longest waits of the probe, with the series then | " + " | ".join(
+            "<br>".join(", ".join(f"{waited * 1000:.0f} ms at {count:,.0f}" if count is not None else
+                                  f"{waited * 1000:.0f} ms" for waited, count in run["longest"])
+                        for run in results[mode]) for mode in MODES) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -189,6 +245,7 @@ def main():
     parser.add_argument("--memory-mib", type=int, default=512)
     parser.add_argument("--seconds", type=int, default=45)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--probe", action="store_true", help="note when the longest waits came, see above")
     parser.add_argument("--machine", default=os.environ.get("FLOOD_MACHINE", platform.node()))
     parser.add_argument("--work", type=pathlib.Path, required=True)
     options = parser.parse_args()

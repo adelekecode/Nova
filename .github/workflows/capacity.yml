@@ -47,6 +47,13 @@ on:
       against:
         description: For compare-builds, the commit to compare with
         default: f850d986
+      flood_memory_mib:
+        description: For flood, max_memory_bytes in MiB
+        default: "512"
+      flood_probe:
+        description: For flood, note when the longest waits came, with a client that writes every 5 ms
+        type: boolean
+        default: false
       series:
         description: For compare-builds, the series, with 1 GiB of max_memory_bytes for each 250,000
         default: "1000000"
@@ -161,12 +168,18 @@ jobs:
           BACKGROUND_MACHINE: GitHub ubuntu-24.04 runner, shared
           MEASURE: ${{ inputs.measure }}
           SERIES: ${{ inputs.series }}
+          FLOOD_MEMORY_MIB: ${{ inputs.flood_memory_mib }}
+          FLOOD_PROBE: ${{ inputs.flood_probe }}
         run: |
           lscpu | grep -E 'Model name|^CPU\(s\)' || true
           free -m
           if [[ "$MEASURE" == flood ]]; then
             # About 10 minutes: 12 runs of 45 seconds.
-            python3 scripts/flood.py target/release --work "$RUNNER_TEMP/measure"
+            [[ "$FLOOD_MEMORY_MIB" =~ ^[0-9]+$ ]] || { echo "flood_memory_mib must be a number"; exit 2; }
+            probe=()
+            if [[ "$FLOOD_PROBE" == true ]]; then probe=(--probe); fi
+            python3 scripts/flood.py target/release --memory-mib "$FLOOD_MEMORY_MIB" "${probe[@]}" \
+              --work "$RUNNER_TEMP/measure"
           elif [[ "$MEASURE" == background ]]; then
             # About 7 minutes.
             python3 scripts/background_latency.py target/release/nova-server --work "$RUNNER_TEMP/measure"
